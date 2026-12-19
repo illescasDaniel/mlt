@@ -22,6 +22,7 @@
 #include <framework/mlt_log.h>
 #include <mlt++/Mlt.h>
 #include <QImage>
+#include <cstdlib>
 #include <QPainter>
 #include <QPainterPath>
 #include <QString>
@@ -50,7 +51,7 @@ static int get_image(mlt_frame frame,
         QImage bgImage;
         convert_mlt_to_qimage(*image, &bgImage, *width, *height, *format);
 
-        QImage fgImage = bgImage.copy();
+        QImage fgImage;
         QPainter painter(&bgImage);
         QPainterPath path;
         mlt_color color = mlt_properties_anim_get_color(properties, "color", position, length);
@@ -63,7 +64,6 @@ static int get_image(mlt_frame frame,
                                | QPainter::HighQualityAntialiasing
 #endif
         );
-        bgImage.fill(QColor(color.r, color.g, color.b, color.a));
         if (mlt_properties_get_int(properties, "circle")) {
             QPointF center(double(*width) / 2.0, double(*height) / 2.0);
             double hypotenuse = sqrt(pow(*width, 2) + pow(*height, 2));
@@ -87,8 +87,15 @@ static int get_image(mlt_frame frame,
             radius *= 0.5 * MIN(rect.w, rect.h);
             path.addRoundedRect(rect.x, rect.y, rect.w, rect.h, radius, radius);
         }
+        // Only the area inside the path is drawn back over the colour: copy that part of the frame, not all of it.
+        // Drawn at the same integer position under the same clip, the result is identical.
+        static const bool full = getenv("MLT_QTCROP_FULL_FRAME") != nullptr;
+        QRect box = full ? bgImage.rect()
+                         : path.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2) & bgImage.rect();
+        fgImage = bgImage.copy(box);
+        bgImage.fill(QColor(color.r, color.g, color.b, color.a));
         painter.setClipPath(path);
-        painter.drawImage(QPointF(0, 0), fgImage);
+        painter.drawImage(QPointF(box.topLeft()), fgImage);
         painter.end();
 
         convert_qimage_to_mlt(&bgImage, *image, *width, *height);
