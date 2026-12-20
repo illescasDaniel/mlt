@@ -66,6 +66,20 @@ static QRect nonzero_rect(const QImage &img)
 Q_GUI_EXPORT extern void qt_blurImage(
     QPainter *p, QImage &blurImage, qreal radius, bool quality, bool alphaOnly, int transposed = 0);
 
+static bool env_on(const char *name)
+{
+    const char *v = getenv(name);
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+// MLT_DROPSHADOW_FAST=1: replay the output of a frame with the same layer alpha (see FastData): 1.
+// MLT_DROPSHADOW_FAST_VERIFY=1: also compute every frame the normal way, use that, and log any difference: 2.
+static int fast_mode()
+{
+    static const int mode = env_on("MLT_DROPSHADOW_FAST_VERIFY") ? 2 : env_on("MLT_DROPSHADOW_FAST") ? 1 : 0;
+    return mode;
+}
+
 // What the effect used to draw one frame, for the fast path (MLT_DROPSHADOW_FAST) to replay it.
 struct EffectInfo
 {
@@ -257,7 +271,8 @@ protected:
         const QPointF pos(offset);
         // The layer is drawn over the shadow with SourceOver: where the layer is opaque the result is the layer
         // whatever was below, so the shadow need not be drawn there (MLT_DROPSHADOW_CLIP=1). Same pixels.
-        static const bool clip = getenv("MLT_DROPSHADOW_CLIP") != nullptr;
+        // Not with MLT_DROPSHADOW_FAST, whose replay assumes the shadow's spans cover whole rows (same output).
+        static const bool clip = getenv("MLT_DROPSHADOW_CLIP") != nullptr && !fast_mode();
         QRect inner;
         const QImage shadow = shadow_for(pixmap, clip ? &inner : nullptr);
         if (m_info)
@@ -376,12 +391,6 @@ static void draw_shadow(QImage &qimg,
     QPainter painter(&qimg);
     scene.render(&painter);
     painter.end();
-}
-
-static bool env_on(const char *name)
-{
-    const char *v = getenv(name);
-    return v && *v && strcmp(v, "0") != 0;
 }
 
 // The alpha bytes of rect r of an RGBA8888 image, packed; or whether they equal packed ones.
@@ -652,14 +661,16 @@ static int get_image(mlt_frame frame,
             }
         };
 
-        // MLT_DROPSHADOW_FAST=1: replay the output of a frame with the same layer alpha (see FastData).
-        // MLT_DROPSHADOW_FAST_VERIFY=1: also compute every frame the normal way, use that, and log any difference.
-        // Not with MLT_DROPSHADOW_CLIP, whose clip splits Qt's spans differently.
-        static const int fast = env_on("MLT_DROPSHADOW_FAST_VERIFY") ? 2
-                                : env_on("MLT_DROPSHADOW_FAST")      ? 1
-                                                                     : 0;
-        static const bool clip = getenv("MLT_DROPSHADOW_CLIP") != nullptr;
-        if (!fast || clip || *image_format != mlt_image_rgba || !cache) {
+        // MLT_DROPSHADOW_FAST / _VERIFY (see fast_mode and FastData). MLT_DROPSHADOW_CLIP is ignored with them.
+        const int fast = fast_mode();
+        static std::once_flag clip_note;
+        if (fast && getenv("MLT_DROPSHADOW_CLIP"))
+            std::call_once(clip_note, [] {
+                mlt_log_info(nullptr,
+                             "[filter dropshadow] dropshadow-fast: MLT_DROPSHADOW_CLIP is ignored with "
+                             "MLT_DROPSHADOW_FAST\n");
+            });
+        if (!fast || *image_format != mlt_image_rgba || !cache) {
             reference(nullptr);
         } else {
             FastKey key;
