@@ -26,6 +26,7 @@
 #include <resource_pool.h>
 
 #include <map>
+#include <stdint.h>
 #include <mlt++/MltDeque.h>
 #include <mlt++/MltFilter.h>
 #include <string>
@@ -150,5 +151,11 @@ private:
     Mlt::Event *closeEvent;
     GLsync prev_sync;
 };
+
+// Large frame copies split across MLT's slice threads (a 4K frame is tens of MB; one thread is bound by memory
+// bandwidth). The result is the same as memcpy / the plain loop.
+void movit_parallel_memcpy(void *dst, const void *src, size_t size);
+// RGBA16 pixels to the three 10-bit planes of yuv444p10 (A dropped).
+void movit_rgba16_to_planes(const uint16_t *src, uint16_t *p0, uint16_t *p1, uint16_t *p2, int count);
 
 #endif // GLSL_MANAGER_H

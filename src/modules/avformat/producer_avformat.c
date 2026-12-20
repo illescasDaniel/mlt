@@ -2360,6 +2360,24 @@ static mlt_colorspace convert_image_yuvp(producer_avformat self,
         src_pix_fmt = intermediate_pix_fmt;
     }
 
+    // Same pixel format, colour matrix and range: libswscale would only copy the planes (its unscaled planar copy),
+    // so copy them directly.
+    if (intermediate_pix_fmt == AV_PIX_FMT_NONE && src_pix_fmt == dst_pix_fmt
+        && self->yuv_colorspace == dst_colorspace && self->full_range == dst_full_range
+        && !getenv("MLT_AVFORMAT_SWS_COPY")) {
+        uint8_t *out_data[4];
+        int out_stride[4];
+        mlt_image_format_planes(format, width, height, buffer, out_data, out_stride);
+        av_image_copy(out_data,
+                      out_stride,
+                      (const uint8_t **) frame->data,
+                      frame->linesize,
+                      src_pix_fmt,
+                      width,
+                      height);
+        return dst_colorspace;
+    }
+
     // Main conversion
     int flags = mlt_get_sws_flags(width, height, src_pix_fmt, width, height, dst_pix_fmt);
     struct SwsContext *context = sws_getContext(
