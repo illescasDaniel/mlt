@@ -26,6 +26,9 @@
 #include <QOpenGLContext>
 #include <QThread>
 
+#include <cstdlib>
+#include <cstring>
+
 typedef void *(*thread_function_t)(void *);
 
 class RenderThread : public QThread
@@ -111,6 +114,34 @@ static void onThreadStarted(mlt_properties owner, mlt_consumer consumer)
     }
 }
 
+// MLT_MOVIT_DEFERRED_READBACK=1: ask the frame about to be rendered to stop the Movit read-back
+// at yuv444p10 and leave the 444 -> 420 conversion to the encoding consumer's own thread, off
+// the GL render thread (see mlt_frame_get_image). Only when there is exactly one nested consumer
+// and it wants yuv420p10, so the conversion it runs on the clone is exactly the one skipped here.
+static bool deferredReadbackEnabled()
+{
+    static const bool enabled = [] {
+        const char *env = getenv("MLT_MOVIT_DEFERRED_READBACK");
+        return env && atoi(env) > 0;
+    }();
+    return enabled;
+}
+
+static void onFrameRender(mlt_properties owner, mlt_consumer consumer, mlt_event_data event_data)
+{
+    Q_UNUSED(owner)
+    mlt_frame frame = mlt_event_data_to_frame(event_data);
+    if (!frame)
+        return;
+    mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
+    mlt_consumer nested = (mlt_consumer) mlt_properties_get_data(properties, "0.consumer", NULL);
+    if (!nested || mlt_properties_get_data(properties, "1.consumer", NULL))
+        return;
+    const char *format = mlt_properties_get(MLT_CONSUMER_PROPERTIES(nested), "mlt_image_format");
+    if (format && !strcmp(format, "yuv420p10"))
+        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "_movit_defer_420", 1);
+}
+
 static void onThreadStopped(mlt_properties owner, mlt_consumer consumer)
 {
     mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
@@ -145,6 +176,11 @@ mlt_consumer consumer_qglsl_init(mlt_profile profile,
                               consumer,
                               "consumer-thread-stopped",
                               (mlt_listener) onThreadStopped);
+            if (deferredReadbackEnabled())
+                mlt_events_listen(properties,
+                                  consumer,
+                                  "consumer-frame-render",
+                                  (mlt_listener) onFrameRender);
             if (!createQApplicationIfNeeded(MLT_CONSUMER_SERVICE(consumer))) {
                 mlt_filter_close(filter);
                 mlt_consumer_close(consumer);

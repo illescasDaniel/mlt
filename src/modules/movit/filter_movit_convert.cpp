@@ -649,6 +649,7 @@ static int convert_image(mlt_frame frame,
         return 1;
 
     int error = 0;
+    int deferred_420 = 0;
     int width = mlt_properties_get_int(properties, "width");
     int height = mlt_properties_get_int(properties, "height");
 
@@ -727,6 +728,16 @@ static int convert_image(mlt_frame frame,
             delete_unchained_input(input);
             GlslManager::get_instance()->unlock_service(frame);
             return 1;
+        }
+
+        // MLT_MOVIT_DEFERRED_READBACK (see mlt_frame_get_image): this is the final conversion of
+        // a frame headed straight for the consumer, so stop at the yuv444p10 that
+        // render_frame_ycbcr() reads back and let the consumer's thread run the 444 -> 420
+        // converter that would otherwise run here. The chain is the same for both formats.
+        if (output_format == mlt_image_yuv420p10
+            && mlt_properties_get_int(properties, "_movit_defer_convert")) {
+            output_format = mlt_image_yuv444p10;
+            deferred_420 = 1;
         }
 
         // Construct the chain unless we already have a good one.
@@ -816,6 +827,8 @@ static int convert_image(mlt_frame frame,
     if (!error) {
         mlt_properties_set_int(properties, "format", output_format);
         *format = output_format;
+        if (deferred_420)
+            mlt_properties_set_int(properties, "_movit_deferred_420", 1);
     }
 
     return error;
