@@ -25,10 +25,7 @@
 #include <mlt++/MltEvent.h>
 #include <mlt++/MltProducer.h>
 #include <resource_pool.h>
-#include <algorithm>
-#include <framework/mlt_slices.h>
 #include <stdlib.h>
-#include <string.h>
 #include <string>
 #include <util.h>
 
@@ -536,83 +533,6 @@ int GlslManager::render_frame_texture(
     return 0;
 }
 
-namespace {
-const size_t PARALLEL_MIN = 1 << 20; // below this one thread is as fast
-int copy_jobs(size_t size)
-{
-    static const bool serial = getenv("MLT_MOVIT_SERIAL_COPY") != nullptr;
-    if (serial || size < PARALLEL_MIN)
-        return 1;
-    return std::max(1, std::min(8, mlt_slices_count_normal()));
-}
-// [begin, end) of the idx-th of jobs equal parts of n, rounded to a multiple of align
-void part(size_t n, size_t align, int idx, int jobs, size_t &begin, size_t &end)
-{
-    size_t per = (n / align + jobs - 1) / jobs * align;
-    begin = std::min(n, per * idx);
-    end = std::min(n, begin + per);
-}
-struct CopyJob
-{
-    uint8_t *dst;
-    const uint8_t *src;
-    size_t size;
-};
-int copy_slice(int, int idx, int jobs, void *cookie)
-{
-    auto j = static_cast<CopyJob *>(cookie);
-    size_t b, e;
-    part(j->size, 64, idx, jobs, b, e);
-    if (e > b)
-        memcpy(j->dst + b, j->src + b, e - b);
-    return 0;
-}
-struct PlanesJob
-{
-    const uint16_t *src;
-    uint16_t *p[3];
-    int count;
-};
-void planes_range(const PlanesJob *j, size_t b, size_t e)
-{
-    const uint16_t *buf = j->src;
-    uint16_t *p0 = j->p[0], *p1 = j->p[1], *p2 = j->p[2];
-    for (size_t i = b; i < e; ++i) {
-        p0[i] = buf[4 * i + 0];
-        p1[i] = buf[4 * i + 1];
-        p2[i] = buf[4 * i + 2];
-    }
-}
-int planes_slice(int, int idx, int jobs, void *cookie)
-{
-    auto j = static_cast<PlanesJob *>(cookie);
-    size_t b, e;
-    part(size_t(j->count), 64, idx, jobs, b, e);
-    planes_range(j, b, e);
-    return 0;
-}
-} // namespace
-
-void movit_parallel_memcpy(void *dst, const void *src, size_t size)
-{
-    CopyJob j{static_cast<uint8_t *>(dst), static_cast<const uint8_t *>(src), size};
-    int jobs = copy_jobs(size);
-    if (jobs <= 1)
-        memcpy(dst, src, size);
-    else
-        mlt_slices_run_normal(jobs, copy_slice, &j);
-}
-
-void movit_rgba16_to_planes(const uint16_t *src, uint16_t *p0, uint16_t *p1, uint16_t *p2, int count)
-{
-    PlanesJob j{src, {p0, p1, p2}, count};
-    int jobs = copy_jobs(size_t(count) * 8);
-    if (jobs <= 1)
-        planes_range(&j, 0, size_t(count));
-    else
-        mlt_slices_run_normal(jobs, planes_slice, &j);
-}
-
 int GlslManager::render_frame_rgba(
     EffectChain *chain, mlt_frame frame, int width, int height, uint8_t **image)
 {
@@ -662,7 +582,7 @@ int GlslManager::render_frame_rgba(
     check_error();
     *image = (uint8_t *) mlt_pool_alloc(img_size);
     mlt_frame_set_image(frame, *image, img_size, mlt_pool_release);
-    movit_parallel_memcpy(*image, buf, img_size);
+    memcpy(*image, buf, img_size);
 
     // Release PBO and FBO
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER_ARB);
@@ -734,7 +654,7 @@ int GlslManager::render_frame_rgba64(
     check_error();
     *image = (uint8_t *) mlt_pool_alloc(img_size);
     mlt_frame_set_image(frame, *image, img_size, mlt_pool_release);
-    movit_parallel_memcpy(*image, buf, img_size);
+    memcpy(*image, buf, img_size);
 
     // Release PBO and FBO
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER_ARB);
@@ -811,7 +731,11 @@ int GlslManager::render_frame_ycbcr(
     int strides[4];
     mlt_image_format_planes(mlt_image_yuv444p10, width, height, *image, planes, strides);
     uint16_t **p = (uint16_t **) planes;
-    movit_rgba16_to_planes(buf, p[0], p[1], p[2], width * height);
+    for (int i = 0; i < width * height; ++i) {
+        p[0][i] = buf[4 * i + 0];
+        p[1][i] = buf[4 * i + 1];
+        p[2][i] = buf[4 * i + 2];
+    }
 
     // Release PBO and FBO
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER_ARB);

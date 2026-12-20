@@ -616,7 +616,7 @@ static uint8_t *make_input_copy(mlt_image_format format, uint8_t *image, int wid
     if (format == mlt_image_yuv422) {
         yuv422_to_yuv422p(image, img_copy, width, height);
     } else {
-        movit_parallel_memcpy(img_copy, image, img_size);
+        memcpy(img_copy, image, img_size);
     }
     return img_copy;
 }
