@@ -19,7 +19,7 @@
 
 #include "common.h"
 #include <MltFilter.h>
-#include <QGraphicsDropShadowEffect>
+#include <QGraphicsEffect>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
 #include <QImage>
@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 // Bounding box of the pixels that are not all zero (every channel, alpha included). Everything outside it is
 // transparent black, which the shadow effect leaves transparent black.
@@ -58,13 +60,173 @@ static QRect nonzero_rect(const QImage &img)
     return QRect(QPoint(left, top), QPoint(right, bottom));
 }
 
-static void draw_shadow(QImage &qimg, const mlt_color &color, double radius, double x, double y)
+Q_GUI_EXPORT extern void qt_blurImage(
+    QPainter *p, QImage &blurImage, qreal radius, bool quality, bool alphaOnly, int transposed = 0);
+
+// The shadow (QPixmapDropShadowFilter's blurred, colourised image) depends only on the alpha channel of the layer
+// and on the filter's parameters. A layer whose shape does not change from frame to frame (a video placed in a
+// rounded rectangle) gets the same shadow every frame, so keep the last one and reuse it while the alpha and the
+// parameters are the same. The result is bit-identical to QGraphicsDropShadowEffect.
+struct ShadowCache
 {
-    auto shadow = new QGraphicsDropShadowEffect;
-    shadow->setColor(QColor(color.r, color.g, color.b, color.a));
-    shadow->setBlurRadius(radius);
-    shadow->setXOffset(x);
-    shadow->setYOffset(y);
+    std::mutex mutex;
+    QSize size;
+    qreal dpr = 0;
+    QImage::Format format = QImage::Format_Invalid;
+    QColor color;
+    qreal radius = 0;
+    QPointF offset;
+    std::vector<uint8_t> alpha;
+    QImage shadow;
+    bool valid = false;
+    long hits = 0, misses = 0;
+};
+
+// The alpha channel of img packed (8 or 16 bits per pixel); false for a format this does not read.
+static bool alpha_of(const QImage &img, std::vector<uint8_t> &out)
+{
+    int off, step, bytes;
+    switch (img.format()) {
+    case QImage::Format_ARGB32:
+    case QImage::Format_ARGB32_Premultiplied:
+        off = Q_BYTE_ORDER == Q_LITTLE_ENDIAN ? 3 : 0, step = 4, bytes = 1;
+        break;
+    case QImage::Format_RGBA8888:
+    case QImage::Format_RGBA8888_Premultiplied:
+        off = 3, step = 4, bytes = 1;
+        break;
+    case QImage::Format_RGBA64:
+    case QImage::Format_RGBA64_Premultiplied:
+        off = 6, step = 8, bytes = 2;
+        break;
+    default:
+        return false;
+    }
+    const int w = img.width(), h = img.height();
+    out.resize(size_t(w) * h * bytes);
+    uint8_t *d = out.data();
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *s = img.constScanLine(y) + off;
+        if (bytes == 1) {
+            for (int x = 0; x < w; ++x)
+                *d++ = s[x * step];
+        } else {
+            for (int x = 0; x < w; ++x) {
+                *d++ = s[x * step];
+                *d++ = s[x * step + 1];
+            }
+        }
+    }
+    return true;
+}
+
+// QGraphicsDropShadowEffect with QPixmapDropShadowFilter::draw inlined and its shadow image cached.
+class CachedDropShadowEffect : public QGraphicsEffect
+{
+public:
+    CachedDropShadowEffect(ShadowCache *cache, const QColor &color, qreal radius, const QPointF &offset)
+        : m_cache(cache)
+        , m_color(color)
+        , m_radius(radius)
+        , m_offset(offset)
+    {}
+
+    QRectF boundingRectFor(const QRectF &rect) const override
+    {
+        return rect.united(
+            rect.translated(m_offset).adjusted(-m_radius, -m_radius, m_radius, m_radius));
+    }
+
+protected:
+    void draw(QPainter *painter) override
+    {
+        if (m_radius <= 0 && m_offset.isNull()) {
+            drawSource(painter);
+            return;
+        }
+        QPoint offset;
+        const QPixmap pixmap = sourcePixmap(Qt::DeviceCoordinates, &offset, PadToEffectiveBoundingRect);
+        if (pixmap.isNull())
+            return;
+
+        QTransform restoreTransform = painter->worldTransform();
+        painter->setWorldTransform(QTransform());
+        const QPointF pos(offset);
+        painter->drawImage(pos, shadow_for(pixmap));
+        painter->drawPixmap(pos, pixmap, QRectF());
+        painter->setWorldTransform(restoreTransform);
+    }
+
+private:
+    QImage make_shadow(const QPixmap &px) const
+    {
+        QImage tmp(px.size(), QImage::Format_ARGB32_Premultiplied);
+        tmp.setDevicePixelRatio(px.devicePixelRatio());
+        tmp.fill(0);
+        QPainter tmpPainter(&tmp);
+        tmpPainter.setCompositionMode(QPainter::CompositionMode_Source);
+        tmpPainter.drawPixmap(m_offset, px);
+        tmpPainter.end();
+
+        // blur the alpha channel
+        QImage blurred(tmp.size(), QImage::Format_ARGB32_Premultiplied);
+        blurred.setDevicePixelRatio(px.devicePixelRatio());
+        blurred.fill(0);
+        QPainter blurPainter(&blurred);
+        qt_blurImage(&blurPainter, tmp, m_radius, false, true);
+        blurPainter.end();
+
+        tmp = std::move(blurred);
+
+        // colourise it
+        tmpPainter.begin(&tmp);
+        tmpPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        tmpPainter.fillRect(tmp.rect(), m_color);
+        tmpPainter.end();
+        return tmp;
+    }
+
+    QImage shadow_for(const QPixmap &px) const
+    {
+        static const bool off = getenv("MLT_DROPSHADOW_NO_CACHE") != nullptr;
+        const QImage img = px.toImage();
+        std::vector<uint8_t> alpha;
+        if (off || !m_cache || !alpha_of(img, alpha))
+            return make_shadow(px);
+
+        std::lock_guard<std::mutex> lock(m_cache->mutex);
+        ShadowCache &c = *m_cache;
+        if (c.valid && c.size == px.size() && c.dpr == px.devicePixelRatio() && c.format == img.format()
+            && c.color == m_color && c.radius == m_radius && c.offset == m_offset && c.alpha == alpha) {
+            ++c.hits;
+            return c.shadow;
+        }
+        ++c.misses;
+        c.shadow = make_shadow(px);
+        c.size = px.size();
+        c.dpr = px.devicePixelRatio();
+        c.format = img.format();
+        c.color = m_color;
+        c.radius = m_radius;
+        c.offset = m_offset;
+        c.alpha.swap(alpha);
+        c.valid = true;
+        return c.shadow;
+    }
+
+    ShadowCache *m_cache;
+    QColor m_color;
+    qreal m_radius;
+    QPointF m_offset;
+};
+
+static void draw_shadow(
+    QImage &qimg, ShadowCache *cache, const mlt_color &color, double radius, double x, double y)
+{
+    auto shadow = new CachedDropShadowEffect(cache,
+                                             QColor(color.r, color.g, color.b, color.a),
+                                             radius,
+                                             QPointF(x, y));
 
     QGraphicsScene scene;
     QGraphicsPixmapItem item;
@@ -103,6 +265,7 @@ static int get_image(mlt_frame frame,
         double radius = filter.anim_get_double("radius", pos, len);
         double x = filter.anim_get_double("x", pos, len);
         double y = filter.anim_get_double("y", pos, len);
+        auto cache = static_cast<ShadowCache *>(filter.get_data("_shadow_cache"));
 
         // The effect blurs and composites the whole frame, but a layer placed on a transparent frame (a
         // picture-in-picture) only has content in a small part of it. Run the same effect on that part plus a margin
@@ -123,10 +286,10 @@ static int get_image(mlt_frame frame,
         const int y1 = std::min(qimg.height(), (box.bottom() + 1 + margin + 15) & ~15);
         const QRect crop(x0, y0, x1 - x0, y1 - y0);
         if (crop == qimg.rect() || 10 * crop.width() * crop.height() > 9 * qimg.width() * qimg.height()) {
-            draw_shadow(qimg, color, radius, x, y);
+            draw_shadow(qimg, cache, color, radius, x, y);
         } else {
             QImage sub = qimg.copy(crop);
-            draw_shadow(sub, color, radius, x, y);
+            draw_shadow(sub, cache, color, radius, x, y);
             const int bpp = qimg.depth() / 8;
             for (int row = 0; row < crop.height(); ++row)
                 memcpy(qimg.scanLine(y0 + row) + x0 * bpp, sub.constScanLine(row), size_t(crop.width()) * bpp);
@@ -169,6 +332,11 @@ mlt_filter filter_dropshadow_init(mlt_profile profile,
     properties.set("radius", 1.0);
     properties.set("x", 8.0);
     properties.set("y", 8.0);
+    properties.set("_shadow_cache", new ShadowCache, 0, [](void *p) {
+        auto c = static_cast<ShadowCache *>(p);
+        mlt_log_debug(nullptr, "[filter dropshadow] shadow cache: %ld hits, %ld misses\n", c->hits, c->misses);
+        delete c;
+    });
 
     return filter;
 }
