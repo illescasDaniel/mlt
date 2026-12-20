@@ -139,7 +139,7 @@ static void onFrameRender(mlt_properties owner, mlt_consumer consumer, mlt_event
         return;
     const char *format = mlt_properties_get(MLT_CONSUMER_PROPERTIES(nested), "mlt_image_format");
     if (format && !strcmp(format, "yuv420p10"))
-        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "_movit_defer_420", 1);
+        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "_movit_defer_420", 2); // 2 = top level
 }
 
 static void onThreadStopped(mlt_properties owner, mlt_consumer consumer)

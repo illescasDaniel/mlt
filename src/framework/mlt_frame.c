@@ -489,7 +489,7 @@ static int get_image_from_service(mlt_frame self,
 /* MLT_MOVIT_DEFERRED_READBACK=1: hand the final yuv444p10 -> yuv420p10 conversion of a
  * Movit-rendered frame to the consumer that encodes it, which runs on another thread.
  *
- * consumer_qglsl sets MOVIT_DEFER_REQUEST on the consumer's top-level frame. The outermost
+ * consumer_qglsl sets MOVIT_DEFER_REQUEST (= 2) on the consumer's top-level frame. The outermost
  * mlt_frame_get_image() of a frame takes (and clears) the request. It passes the request on to
  * the source frame only through get_image_from_service(), which just shares the source's image,
  * never through a filter or transition callback (those may read the pixels). During that
@@ -498,7 +498,8 @@ static int get_image_from_service(mlt_frame self,
  * The consumer's mlt_frame_get_image() on its clone later runs the same converter
  * (avcolour_space) on the same pixels and properties, so the output is identical.
  * Unset: deferred_readback_enabled stays 0 and nothing below changes behaviour. */
-#define MOVIT_DEFER_REQUEST "_movit_defer_420"
+#define MOVIT_DEFER_REQUEST "_movit_defer_420" // 2 on the consumer's frame, 1 on sources
+#define MOVIT_DEFER_REQUEST_TOP 2
 #define MOVIT_DEFER_CONVERT "_movit_defer_convert"
 #define MOVIT_DEFERRED "_movit_deferred_420"
 
@@ -543,12 +544,15 @@ int mlt_frame_get_image(mlt_frame self,
     mlt_image_format requested_format = *format;
     int error = 0;
     int defer = 0;
+    int defer_top = 0;
     mlt_frame defer_source = NULL;
 
     pthread_once(&deferred_readback_once, deferred_readback_init);
-    if (deferred_readback_enabled && mlt_properties_get_int(properties, MOVIT_DEFER_REQUEST)) {
+    if (deferred_readback_enabled
+        && (defer_top = mlt_properties_get_int(properties, MOVIT_DEFER_REQUEST))) {
         // Taken by the outermost call only: filters re-entering this frame do not see it.
         mlt_properties_set_int(properties, MOVIT_DEFER_REQUEST, 0);
+        defer_top = defer_top == MOVIT_DEFER_REQUEST_TOP;
         defer = get_image && requested_format == mlt_image_yuv420p10;
         if (defer && get_image == get_image_from_service) {
             // get_image_from_service() pops this source next and only shares its image.
@@ -586,6 +590,12 @@ int mlt_frame_get_image(mlt_frame self,
                     mlt_properties_set_int(properties, MOVIT_DEFER_CONVERT, 0);
             }
             mlt_properties_set_int(properties, "format", *format);
+            // The consumer passes its own format variable: keep it at the yuv420p10 it asked
+            // for (the frame's "format" stays yuv444p10, which is what its clone converts from).
+            // Source levels keep returning yuv444p10, which their parent checks for above.
+            if (defer_top && defer && *format == mlt_image_yuv444p10
+                && mlt_properties_get_int(properties, MOVIT_DEFERRED))
+                *format = requested_format;
         } else {
             error = generate_test_image(properties, buffer, format, width, height, writable);
         }
