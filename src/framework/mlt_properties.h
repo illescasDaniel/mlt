@@ -90,6 +90,7 @@ MLT_EXPORT int mlt_properties_set_position(mlt_properties self,
 MLT_EXPORT int mlt_properties_set_data(
     mlt_properties self, const char *name, void *value, int length, mlt_destructor, mlt_serialiser);
 MLT_EXPORT void *mlt_properties_get_data(mlt_properties self, const char *name, int *length);
+MLT_EXPORT mlt_destructor mlt_properties_get_destructor(mlt_properties self, const char *name);
 MLT_EXPORT int mlt_properties_rename(mlt_properties self, const char *source, const char *dest);
 MLT_EXPORT int mlt_properties_count(mlt_properties self);
 MLT_EXPORT void mlt_properties_dump(mlt_properties self, FILE *output);

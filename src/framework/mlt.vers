@@ -713,4 +713,6 @@ MLT_7.44.0 {
     mlt_frame_set_resize_alpha;
     mlt_animation_set_loop;
     mlt_animation_get_loop;
+    mlt_property_get_destructor;
+    mlt_properties_get_destructor;
 } MLT_7.42.0;

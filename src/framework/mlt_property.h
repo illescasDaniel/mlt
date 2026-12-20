@@ -71,6 +71,7 @@ MLT_EXPORT char *mlt_property_get_string(mlt_property self);
 MLT_EXPORT char *mlt_property_get_string_l_tf(mlt_property self, mlt_locale_t, mlt_time_format);
 MLT_EXPORT char *mlt_property_get_string_l(mlt_property self, mlt_locale_t);
 MLT_EXPORT void *mlt_property_get_data(mlt_property self, int *length);
+MLT_EXPORT mlt_destructor mlt_property_get_destructor(mlt_property self);
 MLT_EXPORT void mlt_property_close(mlt_property self);
 MLT_EXPORT void mlt_property_pass(mlt_property self, mlt_property that);
 MLT_EXPORT char *mlt_property_get_time(mlt_property self, mlt_time_format, double fps, mlt_locale_t);

@@ -1367,6 +1367,20 @@ void *mlt_properties_get_data(mlt_properties self, const char *name, int *length
     return value == NULL ? NULL : mlt_property_get_data(value, length);
 }
 
+/** Get the destructor of a data property.
+ *
+ * \public \memberof mlt_properties_s
+ * \param self a properties list
+ * \param name the property to query
+ * \return the destructor given when the data was set, or NULL if there is none (the data is borrowed)
+ */
+
+mlt_destructor mlt_properties_get_destructor(mlt_properties self, const char *name)
+{
+    mlt_property value = mlt_properties_find(self, name);
+    return value == NULL ? NULL : mlt_property_get_destructor(value);
+}
+
 /** Store binary data as a property.
  *
  * \public \memberof mlt_properties_s

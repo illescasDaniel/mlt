@@ -456,6 +456,67 @@ static void set_movit_parameters(GlslChain *chain, mlt_service service, mlt_fram
     }
 }
 
+// MLT_MOVIT_NO_INPUT_COPY=1: hand movit the frame's own image instead of a copy
+// when the frame owns it (read once).
+static bool no_input_copy()
+{
+    static const bool enabled = [] {
+        const char *s = getenv("MLT_MOVIT_NO_INPUT_COPY");
+        return s && atoi(s) > 0;
+    }();
+    return enabled;
+}
+
+// The frame property that keeps a borrowed input image (and its destructor) alive.
+static void input_owner_key(mlt_producer producer, char *buf, size_t size)
+{
+    snprintf(buf,
+             size,
+             "_movit input owner_%s",
+             mlt_properties_get(MLT_PRODUCER_PROPERTIES(producer), "_unique_id"));
+}
+
+// Take ownership of the frame's image to use as pixel pointer instead of a copy.
+// Only when the frame owns the buffer (it has a destructor), so nothing else
+// (an image cache, the producer, another frame) can free or change it before
+// the chain renders; the frame would have freed it at mlt_frame_set_image()
+// anyway. Returns NULL when a copy is needed.
+static uint8_t *borrow_input_image(mlt_properties properties,
+                                   mlt_producer producer,
+                                   mlt_image_format format,
+                                   uint8_t *image,
+                                   int width,
+                                   int height)
+{
+    if (!no_input_copy() || format == mlt_image_yuv422 || width < 1 || height < 1)
+        return NULL;
+    int size = 0;
+    if (mlt_properties_get_data(properties, "image", &size) != image
+        || !mlt_properties_get_destructor(properties, "image"))
+        return NULL;
+    if (size > 0 && size < mlt_image_format_size(format, width, height, NULL))
+        return NULL;
+    char key[256];
+    input_owner_key(producer, key, sizeof(key));
+    // Fails if this producer's input on this frame still holds a borrowed image.
+    if (mlt_properties_rename(properties, "image", key))
+        return NULL;
+    return image;
+}
+
+// Release a pixel pointer borrowed by borrow_input_image(). Returns false if
+// pixels is not borrowed (it is an mlt_pool copy).
+static bool release_input_image(mlt_producer producer, mlt_frame frame, uint8_t *pixels)
+{
+    char key[256];
+    input_owner_key(producer, key, sizeof(key));
+    mlt_properties properties = MLT_FRAME_PROPERTIES(frame);
+    if (!pixels || mlt_properties_get_data(properties, key, NULL) != pixels)
+        return false;
+    mlt_properties_set_data(properties, key, NULL, 0, NULL, NULL);
+    return true;
+}
+
 static void dispose_pixel_pointers(GlslChain *chain, mlt_service service, mlt_frame frame)
 {
     if (service == (mlt_service) -1) {
@@ -463,7 +524,9 @@ static void dispose_pixel_pointers(GlslChain *chain, mlt_service service, mlt_fr
         MltInput *input = chain_input(chain, producer);
         if (input)
             input->invalidate_pixel_data();
-        mlt_pool_release(GlslManager::get_input_pixel_pointer(producer, frame));
+        uint8_t *pixels = GlslManager::get_input_pixel_pointer(producer, frame);
+        if (!release_input_image(producer, frame, pixels))
+            mlt_pool_release(pixels);
         return;
     }
 
@@ -690,7 +753,9 @@ static int convert_image(mlt_frame frame,
         }
 
         GlslManager::set_input(producer, frame, input);
-        uint8_t *img_copy = make_input_copy(*format, *image, width, height);
+        uint8_t *img_copy = borrow_input_image(properties, producer, *format, *image, width, height);
+        if (!img_copy)
+            img_copy = make_input_copy(*format, *image, width, height);
 
         if (!img_copy) {
             mlt_log_error(nullptr, "filter movit.convert: make_input_copy failed\n");
@@ -723,6 +788,17 @@ static int convert_image(mlt_frame frame,
             }
             *image = GlslManager::get_input_pixel_pointer(producer, frame);
             *format = input->get_format();
+            // Yield an mlt_pool copy, as without MLT_MOVIT_NO_INPUT_COPY.
+            if (no_input_copy() && *image) {
+                char key[256];
+                input_owner_key(producer, key, sizeof(key));
+                if (mlt_properties_get_data(properties, key, NULL) == *image) {
+                    uint8_t *img_copy = make_input_copy(*format, *image, width, height);
+                    release_input_image(producer, frame, *image);
+                    *image = img_copy;
+                    GlslManager::set_input_pixel_pointer(producer, frame, img_copy);
+                }
+            }
             GlslManager::set_input(producer, frame, NULL);
             delete_unchained_input(input);
             GlslManager::get_instance()->unlock_service(frame);
