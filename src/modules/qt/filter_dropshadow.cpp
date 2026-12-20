@@ -24,6 +24,7 @@
 #include <QGraphicsScene>
 #include <QImage>
 #include <QPainter>
+#include <QRegion>
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,7 @@ struct ShadowCache
     QPointF offset;
     std::vector<uint8_t> alpha;
     QImage shadow;
+    QRect inner; // opaque interior of the layer (see opaque_interior)
     bool valid = false;
     long hits = 0, misses = 0;
 };
@@ -120,6 +122,38 @@ static bool alpha_of(const QImage &img, std::vector<uint8_t> &out)
     return true;
 }
 
+// A rectangle in which every pixel of the alpha plane (bytes per pixel 1 or 2) is fully opaque: the
+// opaque run through the centre column, narrowed to the opaque run of each of its rows around the centre.
+static QRect opaque_interior(const std::vector<uint8_t> &alpha, int w, int h)
+{
+    if (w <= 0 || h <= 0 || alpha.empty())
+        return QRect();
+    const int bytes = int(alpha.size() / (size_t(w) * h));
+    auto opaque = [&](int x, int y) {
+        const uint8_t *a = alpha.data() + (size_t(y) * w + x) * bytes;
+        return bytes == 1 ? a[0] == 0xff : (a[0] == 0xff && a[1] == 0xff);
+    };
+    const int cx = w / 2, cy = h / 2;
+    if (!opaque(cx, cy))
+        return QRect();
+    int y0 = cy, y1 = cy;
+    while (y0 > 0 && opaque(cx, y0 - 1))
+        --y0;
+    while (y1 < h - 1 && opaque(cx, y1 + 1))
+        ++y1;
+    int x0 = 0, x1 = w - 1;
+    for (int y = y0; y <= y1; ++y) {
+        int l = cx, r = cx;
+        while (l > x0 && opaque(l - 1, y))
+            --l;
+        while (r < x1 && opaque(r + 1, y))
+            ++r;
+        x0 = std::max(x0, l);
+        x1 = std::min(x1, r);
+    }
+    return QRect(QPoint(x0, y0), QPoint(x1, y1));
+}
+
 // QGraphicsDropShadowEffect with QPixmapDropShadowFilter::draw inlined and its shadow image cached.
 class CachedDropShadowEffect : public QGraphicsEffect
 {
@@ -152,7 +186,20 @@ protected:
         QTransform restoreTransform = painter->worldTransform();
         painter->setWorldTransform(QTransform());
         const QPointF pos(offset);
-        painter->drawImage(pos, shadow_for(pixmap));
+        // The layer is drawn over the shadow with SourceOver: where the layer is opaque the result is the layer
+        // whatever was below, so the shadow need not be drawn there (MLT_DROPSHADOW_CLIP=1). Same pixels.
+        static const bool clip = getenv("MLT_DROPSHADOW_CLIP") != nullptr;
+        QRect inner;
+        const QImage shadow = shadow_for(pixmap, clip ? &inner : nullptr);
+        if (clip && inner.width() > 2 && inner.height() > 2) {
+            painter->save();
+            QRegion region(QRect(offset, shadow.size()));
+            painter->setClipRegion(region.subtracted(QRegion(inner.translated(offset))), Qt::IntersectClip);
+            painter->drawImage(pos, shadow);
+            painter->restore();
+        } else {
+            painter->drawImage(pos, shadow);
+        }
         painter->drawPixmap(pos, pixmap, QRectF());
         painter->setWorldTransform(restoreTransform);
     }
@@ -186,19 +233,27 @@ private:
         return tmp;
     }
 
-    QImage shadow_for(const QPixmap &px) const
+    QImage shadow_for(const QPixmap &px, QRect *inner) const
     {
         static const bool off = getenv("MLT_DROPSHADOW_NO_CACHE") != nullptr;
         const QImage img = px.toImage();
         std::vector<uint8_t> alpha;
-        if (off || !m_cache || !alpha_of(img, alpha))
+        if (off || !m_cache || !alpha_of(img, alpha)) {
+            if (inner && (!alpha.empty() || alpha_of(img, alpha)))
+                *inner = opaque_interior(alpha, img.width(), img.height());
             return make_shadow(px);
+        }
 
         std::lock_guard<std::mutex> lock(m_cache->mutex);
         ShadowCache &c = *m_cache;
         if (c.valid && c.size == px.size() && c.dpr == px.devicePixelRatio() && c.format == img.format()
             && c.color == m_color && c.radius == m_radius && c.offset == m_offset && c.alpha == alpha) {
             ++c.hits;
+            if (inner) {
+                if (c.inner.isNull())
+                    c.inner = opaque_interior(c.alpha, img.width(), img.height());
+                *inner = c.inner;
+            }
             return c.shadow;
         }
         ++c.misses;
@@ -210,6 +265,9 @@ private:
         c.radius = m_radius;
         c.offset = m_offset;
         c.alpha.swap(alpha);
+        c.inner = inner ? opaque_interior(c.alpha, img.width(), img.height()) : QRect();
+        if (inner)
+            *inner = c.inner;
         c.valid = true;
         return c.shadow;
     }
