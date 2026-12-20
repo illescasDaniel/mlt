@@ -540,7 +540,8 @@ namespace {
 const size_t PARALLEL_MIN = 1 << 20; // below this one thread is as fast
 int copy_jobs(size_t size)
 {
-    if (size < PARALLEL_MIN)
+    static const bool serial = getenv("MLT_MOVIT_SERIAL_COPY") != nullptr;
+    if (serial || size < PARALLEL_MIN)
         return 1;
     return std::max(1, std::min(8, mlt_slices_count_normal()));
 }
