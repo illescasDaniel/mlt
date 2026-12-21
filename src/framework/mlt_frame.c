@@ -27,6 +27,7 @@
 #include "mlt_producer.h"
 #include "mlt_profile.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -478,6 +479,39 @@ static int generate_test_image(mlt_properties properties,
     return error;
 }
 
+static int get_image_from_service(mlt_frame self,
+                                  uint8_t **buffer,
+                                  mlt_image_format *format,
+                                  int *width,
+                                  int *height,
+                                  int writable);
+
+/* MLT_MOVIT_DEFERRED_READBACK=1: hand the final yuv444p10 -> yuv420p10 conversion of a
+ * Movit-rendered frame to the consumer that encodes it, which runs on another thread.
+ *
+ * consumer_qglsl sets MOVIT_DEFER_REQUEST (= 2) on the consumer's top-level frame. The outermost
+ * mlt_frame_get_image() of a frame takes (and clears) the request. It passes the request on to
+ * the source frame only through get_image_from_service(), which just shares the source's image,
+ * never through a filter or transition callback (those may read the pixels). During that
+ * frame's own final conversion (MOVIT_DEFER_CONVERT), movit.convert may stop at yuv444p10 and set
+ * MOVIT_DEFERRED; a frame whose source did that skips its own conversion and is marked too.
+ * The consumer's mlt_frame_get_image() on its clone later runs the same converter
+ * (avcolour_space) on the same pixels and properties, so the output is identical.
+ * Unset: deferred_readback_enabled stays 0 and nothing below changes behaviour. */
+#define MOVIT_DEFER_REQUEST "_movit_defer_420" // 2 on the consumer's frame, 1 on sources
+#define MOVIT_DEFER_REQUEST_TOP 2
+#define MOVIT_DEFER_CONVERT "_movit_defer_convert"
+#define MOVIT_DEFERRED "_movit_deferred_420"
+
+static pthread_once_t deferred_readback_once = PTHREAD_ONCE_INIT;
+static int deferred_readback_enabled = 0;
+
+static void deferred_readback_init(void)
+{
+    const char *env = getenv("MLT_MOVIT_DEFERRED_READBACK");
+    deferred_readback_enabled = env && atoi(env) > 0;
+}
+
 /** Get the image associated to the frame.
  *
  * You should express the desired format, width, and height as inputs. As long
@@ -509,18 +543,59 @@ int mlt_frame_get_image(mlt_frame self,
     mlt_get_image get_image = mlt_frame_pop_get_image(self);
     mlt_image_format requested_format = *format;
     int error = 0;
+    int defer = 0;
+    int defer_top = 0;
+    mlt_frame defer_source = NULL;
+
+    pthread_once(&deferred_readback_once, deferred_readback_init);
+    if (deferred_readback_enabled
+        && (defer_top = mlt_properties_get_int(properties, MOVIT_DEFER_REQUEST))) {
+        // Taken by the outermost call only: filters re-entering this frame do not see it.
+        mlt_properties_set_int(properties, MOVIT_DEFER_REQUEST, 0);
+        defer_top = defer_top == MOVIT_DEFER_REQUEST_TOP;
+        defer = get_image && requested_format == mlt_image_yuv420p10;
+        if (defer && get_image == get_image_from_service) {
+            // get_image_from_service() pops this source next and only shares its image.
+            defer_source = mlt_deque_peek_back(self->stack_image);
+            if (defer_source)
+                mlt_properties_set_int(MLT_FRAME_PROPERTIES(defer_source), MOVIT_DEFER_REQUEST, 1);
+        }
+    }
 
     if (get_image) {
         mlt_properties_set_int(properties,
                                "image_count",
                                mlt_properties_get_int(properties, "image_count") - 1);
         error = get_image(self, buffer, format, width, height, writable);
+        if (defer_source)
+            mlt_properties_set_int(MLT_FRAME_PROPERTIES(defer_source), MOVIT_DEFER_REQUEST, 0);
         if (!error && buffer && *buffer) {
             mlt_properties_set_int(properties, "width", *width);
             mlt_properties_set_int(properties, "height", *height);
-            if (mlt_frame_has_convert_image(self) && requested_format != mlt_image_none)
+            if (defer_source && *format == mlt_image_yuv444p10
+                && mlt_properties_get_int(MLT_FRAME_PROPERTIES(defer_source), MOVIT_DEFERRED)) {
+                // The source stopped at yuv444p10 on purpose; the consumer converts it.
+                mlt_properties_set_int(properties, MOVIT_DEFERRED, 1);
+            } else if (mlt_frame_has_convert_image(self) && requested_format != mlt_image_none) {
+                // A pending scaled conversion request (convert_image_width) is not carried to
+                // the consumer's clone, so keep that conversion here.
+                if (defer
+                    && (mlt_properties_get_int(properties, "convert_image_width")
+                        || mlt_properties_get_int(properties, "convert_image_height")))
+                    defer = 0;
+                if (defer)
+                    mlt_properties_set_int(properties, MOVIT_DEFER_CONVERT, 1);
                 mlt_frame_convert_image(self, buffer, format, requested_format);
+                if (defer)
+                    mlt_properties_set_int(properties, MOVIT_DEFER_CONVERT, 0);
+            }
             mlt_properties_set_int(properties, "format", *format);
+            // The consumer passes its own format variable: keep it at the yuv420p10 it asked
+            // for (the frame's "format" stays yuv444p10, which is what its clone converts from).
+            // Source levels keep returning yuv444p10, which their parent checks for above.
+            if (defer_top && defer && *format == mlt_image_yuv444p10
+                && mlt_properties_get_int(properties, MOVIT_DEFERRED))
+                *format = requested_format;
         } else {
             error = generate_test_image(properties, buffer, format, width, height, writable);
         }
