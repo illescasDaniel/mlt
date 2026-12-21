@@ -114,17 +114,13 @@ static void onThreadStarted(mlt_properties owner, mlt_consumer consumer)
     }
 }
 
-// MLT_MOVIT_DEFERRED_READBACK=1: ask the frame about to be rendered to stop the Movit read-back
+// Ask the frame about to be rendered to stop the Movit read-back
 // at yuv444p10 and leave the 444 -> 420 conversion to the encoding consumer's own thread, off
 // the GL render thread (see mlt_frame_get_image). Only when there is exactly one nested consumer
 // and it wants yuv420p10, so the conversion it runs on the clone is exactly the one skipped here.
 static bool deferredReadbackEnabled()
 {
-    static const bool enabled = [] {
-        const char *env = getenv("MLT_MOVIT_DEFERRED_READBACK");
-        return env && atoi(env) > 0;
-    }();
-    return enabled;
+    return true;
 }
 
 static void onFrameRender(mlt_properties owner, mlt_consumer consumer, mlt_event_data event_data)

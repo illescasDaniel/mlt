@@ -72,15 +72,16 @@ static bool env_on(const char *name)
     return v && *v && strcmp(v, "0") != 0;
 }
 
-// MLT_DROPSHADOW_FAST=1: replay the output of a frame with the same layer alpha (see FastData): 1.
-// MLT_DROPSHADOW_FAST_VERIFY=1: also compute every frame the normal way, use that, and log any difference: 2.
+// Replay the output of a frame with the same layer alpha (see FastData): 1, always on.
+// MLT_DROPSHADOW_FAST_VERIFY=1 (a check, e.g. after a Qt upgrade): also compute every frame the normal way, use
+// that, and log any difference: 2.
 static int fast_mode()
 {
-    static const int mode = env_on("MLT_DROPSHADOW_FAST_VERIFY") ? 2 : env_on("MLT_DROPSHADOW_FAST") ? 1 : 0;
+    static const int mode = env_on("MLT_DROPSHADOW_FAST_VERIFY") ? 2 : 1;
     return mode;
 }
 
-// What the effect used to draw one frame, for the fast path (MLT_DROPSHADOW_FAST) to replay it.
+// What the effect used to draw one frame, for the fast path to replay it.
 struct EffectInfo
 {
     bool used = false;     // drew a shadow (not the drawSource shortcut)
@@ -93,7 +94,7 @@ struct EffectInfo
     QImage::Format itemFormat = QImage::Format_Invalid;
 };
 
-// MLT_DROPSHADOW_FAST: replay of the filter's output for a layer whose alpha, place and parameters do not change.
+// The fast path: replay of the filter's output for a layer whose alpha, place and parameters do not change.
 // The region (the crop, or the whole frame) is split into
 //   - outside the nonzero box: the input is all zero there (nonzero_rect), so the output depends only on the shadow
 //     (and on which pixels share a SIMD group, which depends only on the alpha): copied from the first frame's output;
@@ -149,7 +150,7 @@ struct ShadowCache
     QRect inner; // opaque interior of the layer (see opaque_interior)
     bool valid = false;
     long hits = 0, misses = 0;
-    // MLT_DROPSHADOW_FAST
+    // The fast path
     std::shared_ptr<const FastData> fast;
     long fast_used = 0; // replays of the current fast data
     int skip = 0, backoff = 0;
@@ -269,23 +270,10 @@ protected:
         }
         painter->setWorldTransform(QTransform());
         const QPointF pos(offset);
-        // The layer is drawn over the shadow with SourceOver: where the layer is opaque the result is the layer
-        // whatever was below, so the shadow need not be drawn there (MLT_DROPSHADOW_CLIP=1). Same pixels.
-        // Not with MLT_DROPSHADOW_FAST, whose replay assumes the shadow's spans cover whole rows (same output).
-        static const bool clip = getenv("MLT_DROPSHADOW_CLIP") != nullptr && !fast_mode();
-        QRect inner;
-        const QImage shadow = shadow_for(pixmap, clip ? &inner : nullptr);
+        const QImage shadow = shadow_for(pixmap, nullptr);
         if (m_info)
             m_info->shadow = shadow;
-        if (clip && inner.width() > 2 && inner.height() > 2) {
-            painter->save();
-            QRegion region(QRect(offset, shadow.size()));
-            painter->setClipRegion(region.subtracted(QRegion(inner.translated(offset))), Qt::IntersectClip);
-            painter->drawImage(pos, shadow);
-            painter->restore();
-        } else {
-            painter->drawImage(pos, shadow);
-        }
+        painter->drawImage(pos, shadow);
         painter->drawPixmap(pos, pixmap, QRectF());
         painter->setWorldTransform(restoreTransform);
     }
@@ -661,15 +649,8 @@ static int get_image(mlt_frame frame,
             }
         };
 
-        // MLT_DROPSHADOW_FAST / _VERIFY (see fast_mode and FastData). MLT_DROPSHADOW_CLIP is ignored with them.
+        // The fast path, or with MLT_DROPSHADOW_FAST_VERIFY its check (see fast_mode and FastData).
         const int fast = fast_mode();
-        static std::once_flag clip_note;
-        if (fast && getenv("MLT_DROPSHADOW_CLIP"))
-            std::call_once(clip_note, [] {
-                mlt_log_info(nullptr,
-                             "[filter dropshadow] dropshadow-fast: MLT_DROPSHADOW_CLIP is ignored with "
-                             "MLT_DROPSHADOW_FAST\n");
-            });
         if (!fast || *image_format != mlt_image_rgba || !cache) {
             reference(nullptr);
         } else {

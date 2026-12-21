@@ -456,15 +456,10 @@ static void set_movit_parameters(GlslChain *chain, mlt_service service, mlt_fram
     }
 }
 
-// MLT_MOVIT_NO_INPUT_COPY=1: hand movit the frame's own image instead of a copy
-// when the frame owns it (read once).
+// Hand movit the frame's own image instead of a copy when the frame owns it (same pixels, one 4K copy less).
 static bool no_input_copy()
 {
-    static const bool enabled = [] {
-        const char *s = getenv("MLT_MOVIT_NO_INPUT_COPY");
-        return s && atoi(s) > 0;
-    }();
-    return enabled;
+    return true;
 }
 
 // The frame property that keeps a borrowed input image (and its destructor) alive.
@@ -789,7 +784,7 @@ static int convert_image(mlt_frame frame,
             }
             *image = GlslManager::get_input_pixel_pointer(producer, frame);
             *format = input->get_format();
-            // Yield an mlt_pool copy, as without MLT_MOVIT_NO_INPUT_COPY.
+            // Yield an mlt_pool copy, as for an input that was copied.
             if (no_input_copy() && *image) {
                 char key[256];
                 input_owner_key(producer, key, sizeof(key));
@@ -806,7 +801,7 @@ static int convert_image(mlt_frame frame,
             return 1;
         }
 
-        // MLT_MOVIT_DEFERRED_READBACK (see mlt_frame_get_image): this is the final conversion of
+        // Deferred read-back (see mlt_frame_get_image): this is the final conversion of
         // a frame headed straight for the consumer, so stop at the yuv444p10 that
         // render_frame_ycbcr() reads back and let the consumer's thread run the 444 -> 420
         // converter that would otherwise run here. The chain is the same for both formats.

@@ -486,7 +486,7 @@ static int get_image_from_service(mlt_frame self,
                                   int *height,
                                   int writable);
 
-/* MLT_MOVIT_DEFERRED_READBACK=1: hand the final yuv444p10 -> yuv420p10 conversion of a
+/* Deferred read-back: hand the final yuv444p10 -> yuv420p10 conversion of a
  * Movit-rendered frame to the consumer that encodes it, which runs on another thread.
  *
  * consumer_qglsl sets MOVIT_DEFER_REQUEST (= 2) on the consumer's top-level frame. The outermost
@@ -497,7 +497,8 @@ static int get_image_from_service(mlt_frame self,
  * MOVIT_DEFERRED; a frame whose source did that skips its own conversion and is marked too.
  * The consumer's mlt_frame_get_image() on its clone later runs the same converter
  * (avcolour_space) on the same pixels and properties, so the output is identical.
- * Unset: deferred_readback_enabled stays 0 and nothing below changes behaviour. */
+ * Always on (it was MLT_MOVIT_DEFERRED_READBACK=1 while it was an experiment): same pixels, less work on the
+ * render thread. */
 #define MOVIT_DEFER_REQUEST "_movit_defer_420" // 2 on the consumer's frame, 1 on sources
 #define MOVIT_DEFER_REQUEST_TOP 2
 #define MOVIT_DEFER_CONVERT "_movit_defer_convert"
@@ -508,8 +509,7 @@ static int deferred_readback_enabled = 0;
 
 static void deferred_readback_init(void)
 {
-    const char *env = getenv("MLT_MOVIT_DEFERRED_READBACK");
-    deferred_readback_enabled = env && atoi(env) > 0;
+    deferred_readback_enabled = 1;
 }
 
 /** Get the image associated to the frame.
