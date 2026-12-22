@@ -15,6 +15,7 @@ add_library(mltmovit MODULE
   filter_movit_rect.cpp
   filter_movit_resample.cpp
   filter_movit_resize.cpp
+  filter_movit_rounded_shadow.cpp
   filter_movit_saturation.cpp
   filter_movit_vignette.cpp
   filter_movit_white_balance.cpp
@@ -71,6 +72,7 @@ install(FILES
   filter_movit_rect.yml
   filter_movit_resample.yml
   filter_movit_resize.yml
+  filter_movit_rounded_shadow.yml
   filter_movit_saturation.yml
   filter_movit_vignette.yml
   filter_movit_white_balance.yml

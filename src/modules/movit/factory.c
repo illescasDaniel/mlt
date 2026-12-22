@@ -85,6 +85,10 @@ extern mlt_filter filter_movit_resize_init(mlt_profile profile,
                                            mlt_service_type type,
                                            const char *id,
                                            char *arg);
+extern mlt_filter filter_movit_rounded_shadow_init(mlt_profile profile,
+                                                   mlt_service_type type,
+                                                   const char *id,
+                                                   char *arg);
 extern mlt_filter filter_movit_saturation_init(mlt_profile profile,
                                                mlt_service_type type,
                                                const char *id,
@@ -137,6 +141,7 @@ MLTMOVIT_EXPORT MLT_REPOSITORY
     MLT_REGISTER(mlt_service_filter_type, "movit.rect", filter_movit_rect_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.resample", filter_movit_resample_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.resize", filter_movit_resize_init);
+    MLT_REGISTER(mlt_service_filter_type, "movit.rounded_shadow", filter_movit_rounded_shadow_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.saturation", filter_movit_saturation_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.sharpen", filter_deconvolution_sharpen_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.vignette", filter_movit_vignette_init);
@@ -190,6 +195,10 @@ MLTMOVIT_EXPORT MLT_REPOSITORY
                           "movit.resize",
                           metadata,
                           "filter_movit_resize.yml");
+    MLT_REGISTER_METADATA(mlt_service_filter_type,
+                          "movit.rounded_shadow",
+                          metadata,
+                          "filter_movit_rounded_shadow.yml");
     MLT_REGISTER_METADATA(mlt_service_filter_type,
                           "movit.saturation",
                           metadata,

@@ -1,0 +1,66 @@
+schema_version: 7.2
+type: filter
+identifier: movit.rounded_shadow
+title: Rounded Rectangle with Shadow (GLSL)
+version: 1
+copyright: Daniel Illescas Romero
+license: GPLv2
+language: en
+tags:
+  - Video
+description: Crop to a rounded rectangle and draw its drop shadow, on the GPU.
+notes: >
+  Replaces qtcrop (rounded rectangle, transparent outside) followed by dropshadow on a layer, without leaving the
+  GPU. The shadow is the rectangle's, not the layer's: use it on layers that fill the rectangle and are opaque.
+image_formats:
+  - glsl
+parameters:
+  - identifier: rect
+    title: Rectangle
+    type: rect
+    default: "0%/0%:100%x100%"
+    mutable: yes
+    animation: yes
+
+  - identifier: radius
+    title: Corner radius
+    description: As a fraction of half the shorter side of the rectangle.
+    type: float
+    minimum: 0
+    maximum: 1
+    default: 0
+    mutable: yes
+    animation: yes
+
+  - identifier: shadow_color
+    title: Shadow color
+    description: The alpha component is the strength of the shadow; 0 draws none.
+    type: color
+    default: "#00000000"
+    mutable: yes
+    animation: yes
+
+  - identifier: shadow_radius
+    title: Shadow blur radius
+    type: float
+    minimum: 0
+    default: 0
+    unit: pixels
+    mutable: yes
+    animation: yes
+
+  - identifier: shadow_x
+    title: Shadow X offset
+    type: float
+    default: 0
+    unit: pixels
+    mutable: yes
+    animation: yes
+
+  - identifier: shadow_y
+    title: Shadow Y offset
+    type: float
+    default: 0
+    unit: pixels
+    mutable: yes
+    animation: yes
