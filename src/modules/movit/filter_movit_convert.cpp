@@ -25,6 +25,7 @@
 #include "filter_glsl_manager.h"
 #include "mlt_flip_effect.h"
 #include "mlt_movit_input.h"
+#include "movit_cuda.h"
 
 #include <effect_chain.h>
 #include <mlt++/MltProducer.h>
@@ -700,6 +701,14 @@ static int convert_image(mlt_frame frame,
                   mlt_image_format_name(output_format),
                   mlt_frame_get_position(frame));
 
+    // A frame rendered into a CUDA surface whose pixels are wanted after all. No GL needed.
+    if (*format == mlt_image_private && movit_cuda_is_surface(frame)) {
+        if (movit_cuda_read_back(frame, image, format))
+            return 1;
+        if (*format == output_format)
+            return 0;
+    }
+
     // Check if OpenGL is not initialized or not supported.
     GlslManager *glsl = GlslManager::get_instance();
     if (!glsl || !glsl->get_int("glsl_supported"))
@@ -823,8 +832,25 @@ static int convert_image(mlt_frame frame,
         GlslChain *chain = GlslManager::get_chain(leaf_service);
         set_movit_parameters(chain, leaf_service, frame);
 
-        error
-            = movit_render(chain->effect_chain, frame, format, output_format, width, height, image);
+        // MLT_MOVIT_CUDA_ENCODE: the encoder takes this frame on the GPU; nothing is read back.
+        if (deferred_420
+            && movit_cuda_render(GlslManager::get_instance(),
+                                 chain->effect_chain,
+                                 frame,
+                                 width,
+                                 height,
+                                 image)) {
+            output_format = mlt_image_private;
+            deferred_420 = 0;
+        } else {
+            error = movit_render(chain->effect_chain,
+                                 frame,
+                                 format,
+                                 output_format,
+                                 width,
+                                 height,
+                                 image);
+        }
 
         dispose_pixel_pointers(chain, leaf_service, frame);
     }

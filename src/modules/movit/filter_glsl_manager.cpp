@@ -20,6 +20,7 @@
 
 #include "filter_glsl_manager.h"
 #include "mlt_movit_input.h"
+#include "movit_cuda.h"
 #include <effect_chain.h>
 #include <init.h>
 #include <mlt++/MltEvent.h>
@@ -225,6 +226,7 @@ glsl_pbo GlslManager::get_pbo(int size)
 
 void GlslManager::cleanupContext()
 {
+    movit_cuda_close();
     lock();
     while (texture_list.peek_back()) {
         glsl_texture texture = (glsl_texture) texture_list.peek_back();

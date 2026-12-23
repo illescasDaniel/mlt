@@ -20,6 +20,7 @@ add_library(mltmovit MODULE
   filter_movit_vignette.cpp
   filter_movit_white_balance.cpp
   mlt_movit_input.cpp mlt_movit_input.h
+  movit_cuda.cpp movit_cuda.h movit_cuda_shaders.h
   optional_effect.h
   transition_movit_luma.cpp
   transition_movit_mix.cpp
@@ -46,6 +47,12 @@ endif()
 if(UNIX AND NOT APPLE)
   target_sources(mltmovit PRIVATE consumer_xgl.c)
   target_link_libraries(mltmovit PRIVATE X11::X11)
+endif()
+
+# MLT_MOVIT_CUDA_ENCODE (libcuda is loaded at run time through the nv-codec-headers loader)
+if(TARGET PkgConfig::ffnvcodec)
+  target_link_libraries(mltmovit PRIVATE PkgConfig::ffnvcodec ${CMAKE_DL_LIBS})
+  target_compile_definitions(mltmovit PRIVATE HAVE_FFNVCODEC)
 endif()
 
 pkg_get_variable(SHADERDIR movit shaderdir)
