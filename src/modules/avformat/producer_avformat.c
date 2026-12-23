@@ -77,6 +77,23 @@
 #define VFR_THRESHOLD \
     (3) // The minimum number of video frames with differing durations to be considered VFR.
 
+/** Decode ahead (off with MLT_AVFORMAT_DECODE_AHEAD=0): what a get_image call depends on, besides the
+ * producer state. The worker runs the normal get_image for position + 1 with these inputs.
+ */
+struct decode_ahead_key
+{
+    mlt_position position;
+    mlt_image_format format; // requested format, before pick_image_format()
+    int dst_colorspace;      // profile colorspace (used when format != none)
+    int dst_full_range;      // mlt_image_full_range(consumer.color_range)
+    int has_scale;
+    double consumer_scale; // only read for hwaccel, kept for exactness
+    double speed;
+    double video_delay;
+};
+
+enum { DECODE_AHEAD_IDLE = 0, DECODE_AHEAD_PENDING, DECODE_AHEAD_RUNNING };
+
 struct producer_avformat_s
 {
     mlt_producer parent;
@@ -146,6 +163,23 @@ struct producer_avformat_s
     int is_audio_synchronizing;
     int video_send_result;
     int reset_image_cache;
+    // Decode ahead (MLT_AVFORMAT_DECODE_AHEAD). All fields below are guarded by ahead_mutex.
+    pthread_mutex_t ahead_mutex;
+    pthread_cond_t ahead_cond;
+    pthread_t ahead_thread;
+    int is_ahead_init;                 // ahead_mutex/ahead_cond initialized
+    int is_ahead_thread_init;          // ahead_thread created
+    int ahead_state;                   // DECODE_AHEAD_*
+    int ahead_stop;                    // worker must exit (producer_avformat_close)
+    int ahead_disabled;                // parent producer is closing: no new jobs
+    mlt_position ahead_last_position;  // last position requested by a real get_image call
+    struct decode_ahead_key ahead_job; // pending/running job
+    mlt_frame ahead_slot;              // finished job: the frame it filled, or NULL
+    struct decode_ahead_key ahead_slot_key;
+    int ahead_slot_error;
+    mlt_image_format ahead_slot_format;
+    int ahead_slot_width;
+    int ahead_slot_height;
     struct
     {
         int pix_fmt;
@@ -176,6 +210,7 @@ static void get_audio_streams_info(producer_avformat self);
 static mlt_audio_format pick_audio_format(int sample_fmt);
 static int pick_av_pixel_format(int *pix_fmt, int full_range);
 static void property_changed(mlt_service owner, producer_avformat self, char *name);
+static int decode_ahead_mode(void);
 
 static void init_mutexes(producer_avformat self)
 {
@@ -190,6 +225,13 @@ static void init_mutexes(producer_avformat self)
     pthread_mutex_init(&self->open_mutex, &attr);
     pthread_mutex_init(&self->close_mutex, &attr);
     pthread_mutexattr_destroy(&attr);
+    if (decode_ahead_mode()) {
+        pthread_mutex_init(&self->ahead_mutex, NULL);
+        pthread_cond_init(&self->ahead_cond, NULL);
+        // Not POSITION_INVALID (-1): a single request of position 0 is not a sequence.
+        self->ahead_last_position = POSITION_INITIAL;
+        self->is_ahead_init = 1;
+    }
     self->is_mutex_init = 1;
 }
 
@@ -2912,17 +2954,21 @@ static mlt_frame get_cached_picture(producer_avformat self,
 /** Get an image from a frame.
 */
 
-static int producer_get_image(mlt_frame frame,
-                              uint8_t **buffer,
-                              mlt_image_format *format,
-                              int *width,
-                              int *height,
-                              int writable)
+static int producer_get_image_impl(producer_avformat self,
+                                   mlt_frame frame,
+                                   uint8_t **buffer,
+                                   mlt_image_format *format,
+                                   int *width,
+                                   int *height,
+                                   int writable,
+                                   int ahead)
 {
     // Get the producer
-    producer_avformat self = mlt_frame_pop_service(frame);
-    mlt_producer producer = self->parent;
     const mlt_image_format requested_format = *format;
+    mlt_producer producer = self->parent;
+    // The decode ahead worker (ahead != 0) releases the service lock before converting, so that
+    // producer_get_frame() on the consumer's thread does not wait for the conversion.
+    int service_locked = 1;
 
     // Get the properties from the frame
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
@@ -3054,6 +3100,10 @@ static int producer_get_image(mlt_frame frame,
         // Duplicate it
         set_image_size(self, width, height);
         if ((image_size = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
+            if (ahead) {
+                mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+                service_locked = 0;
+            }
             convert_image(self,
                           frame_properties,
                           self->video_frame,
@@ -3433,6 +3483,10 @@ static int producer_get_image(mlt_frame frame,
                 set_image_size(self, width, height);
                 if ((image_size
                      = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
+                    if (ahead) {
+                        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+                        service_locked = 0;
+                    }
                     convert_image(self,
                                   frame_properties,
                                   self->video_frame,
@@ -3533,11 +3587,429 @@ exit_get_image:
     mlt_properties_set_int(properties, "meta.media.top_field_first", self->top_field_first);
     mlt_properties_set_int(properties, "meta.media.progressive", self->progressive);
     mlt_properties_set_int(properties, "_probe_complete", 1);
-    mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+    if (service_locked)
+        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
 
     mlt_log_timings_end(NULL, __FUNCTION__);
 
     return !got_picture;
+}
+
+/* Decode ahead (MLT_AVFORMAT_DECODE_AHEAD, read once).
+ *   0: off.
+ *   1: the default, only when converting the source is expensive (it needs libswscale to do more than copy
+ *      planes, e.g. yuva444p12 -> rgba). Plain copies stay on the synchronous path.
+ *   2: every source.
+ *
+ * When a producer's images are requested in order (N, N+1, ...), after returning frame N a
+ * per-producer worker thread runs the unchanged producer_get_image_impl() for N+1 on a private
+ * frame, with the same inputs the real request is predicted to have (struct decode_ahead_key).
+ * When the real request for N+1 arrives with that key, it adopts the private frame's image instead
+ * of decoding; any mismatch falls back to the synchronous path.
+ *
+ * Exactness: the worker runs the very same code, under the same service lock and video_mutex, in
+ * the same order (N+1 strictly after N, before N+2) as the synchronous call would have, so libav
+ * state, positions, conceal and image cache evolve identically, and the image is bit-identical.
+ * The one difference: the worker releases the service lock once it only has the conversion and the
+ * bookkeeping under video_mutex left.
+ *
+ * Locking: ahead_mutex is a leaf lock (nothing else is taken while it is held). The worker holds no
+ * lock of its own while running impl, which takes the service lock and video_mutex itself, exactly
+ * like a second consumer thread would. A real call waits for a running job before taking any lock;
+ * callers never hold the producer's service lock across get_image (the lock is not recursive and
+ * impl takes it), so the job can always finish.
+ */
+
+static int s_decode_ahead = 0;
+static pthread_once_t s_decode_ahead_once = PTHREAD_ONCE_INIT;
+
+static void decode_ahead_init_once(void)
+{
+    const char *env = getenv("MLT_AVFORMAT_DECODE_AHEAD");
+    s_decode_ahead = env ? CLAMP(atoi(env), 0, 2) : 1;
+}
+
+static int decode_ahead_mode(void)
+{
+    pthread_once(&s_decode_ahead_once, decode_ahead_init_once);
+    return s_decode_ahead;
+}
+
+static void decode_ahead_make_key(producer_avformat self,
+                                  mlt_frame frame,
+                                  mlt_position position,
+                                  mlt_image_format format,
+                                  struct decode_ahead_key *key)
+{
+    mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
+    mlt_properties properties = MLT_PRODUCER_PROPERTIES(self->parent);
+    mlt_profile profile = mlt_service_profile(MLT_PRODUCER_SERVICE(self->parent));
+    memset(key, 0, sizeof(*key));
+    key->position = position;
+    key->format = format;
+    key->dst_colorspace = profile ? profile->colorspace : 0;
+    key->dst_full_range = mlt_image_full_range(
+        mlt_properties_get(frame_properties, "consumer.color_range"));
+    key->has_scale = mlt_properties_exists(frame_properties, "consumer.scale");
+    key->consumer_scale = key->has_scale
+                              ? mlt_properties_get_double(frame_properties, "consumer.scale")
+                              : 0.0;
+    key->speed = mlt_producer_get_speed(self->parent);
+    key->video_delay = mlt_properties_get_double(properties, "video_delay");
+}
+
+static int decode_ahead_key_equal(const struct decode_ahead_key *a, const struct decode_ahead_key *b)
+{
+    return a->position == b->position && a->format == b->format
+           && a->dst_colorspace == b->dst_colorspace && a->dst_full_range == b->dst_full_range
+           && a->has_scale == b->has_scale && a->consumer_scale == b->consumer_scale
+           && a->speed == b->speed && a->video_delay == b->video_delay;
+}
+
+static void *decode_ahead_worker(void *param)
+{
+    producer_avformat self = param;
+
+    pthread_mutex_lock(&self->ahead_mutex);
+    for (;;) {
+        while (!self->ahead_stop && self->ahead_state != DECODE_AHEAD_PENDING)
+            pthread_cond_wait(&self->ahead_cond, &self->ahead_mutex);
+        if (self->ahead_stop)
+            break;
+        if (self->ahead_disabled || !self->parent) {
+            self->ahead_state = DECODE_AHEAD_IDLE;
+            pthread_cond_broadcast(&self->ahead_cond);
+            continue;
+        }
+        // Claim the job. From here the real call and producer_close wait for us, so the parent
+        // producer stays alive until we are done.
+        struct decode_ahead_key job = self->ahead_job;
+        mlt_frame previous = self->ahead_slot;
+        self->ahead_slot = NULL;
+        self->ahead_state = DECODE_AHEAD_RUNNING;
+        pthread_mutex_unlock(&self->ahead_mutex);
+
+        mlt_frame_close(previous);
+
+        // A private frame carrying exactly what impl reads from a frame.
+        mlt_frame ahead = mlt_frame_init(MLT_PRODUCER_SERVICE(self->parent));
+        int error = 1;
+        mlt_image_format format = job.format;
+        int width = 0;
+        int height = 0;
+        if (ahead) {
+            mlt_properties ahead_properties = MLT_FRAME_PROPERTIES(ahead);
+            mlt_properties_set_position(ahead_properties, "original_position", job.position);
+            if (job.dst_full_range)
+                mlt_properties_set(ahead_properties, "consumer.color_range", "full");
+            if (job.has_scale)
+                mlt_properties_set_double(ahead_properties, "consumer.scale", job.consumer_scale);
+            uint8_t *buffer = NULL;
+            error = producer_get_image_impl(self, ahead, &buffer, &format, &width, &height, 1, 1);
+        }
+
+        pthread_mutex_lock(&self->ahead_mutex);
+        self->ahead_slot = ahead;
+        self->ahead_slot_key = job;
+        self->ahead_slot_error = error;
+        self->ahead_slot_format = format;
+        self->ahead_slot_width = width;
+        self->ahead_slot_height = height;
+        self->ahead_state = DECODE_AHEAD_IDLE;
+        pthread_cond_broadcast(&self->ahead_cond);
+    }
+    pthread_mutex_unlock(&self->ahead_mutex);
+    return NULL;
+}
+
+/** Wait for a running job and drop any pending one and the slot; no new jobs after this if
+ * \p disable. Must not be called with the producer's service lock held.
+ */
+
+static void decode_ahead_quiesce(producer_avformat self, int disable)
+{
+    if (!self->is_ahead_init)
+        return;
+    pthread_mutex_lock(&self->ahead_mutex);
+    if (disable)
+        self->ahead_disabled = 1;
+    if (self->ahead_state == DECODE_AHEAD_PENDING)
+        self->ahead_state = DECODE_AHEAD_IDLE;
+    while (self->ahead_state == DECODE_AHEAD_RUNNING)
+        pthread_cond_wait(&self->ahead_cond, &self->ahead_mutex);
+    mlt_frame slot = self->ahead_slot;
+    self->ahead_slot = NULL;
+    pthread_mutex_unlock(&self->ahead_mutex);
+    mlt_frame_close(slot);
+}
+
+/** Stop and join the worker, and free the slot (producer_avformat_close). */
+
+static void decode_ahead_stop(producer_avformat self)
+{
+    if (!self->is_ahead_init)
+        return;
+    pthread_mutex_lock(&self->ahead_mutex);
+    self->ahead_stop = 1;
+    self->ahead_disabled = 1;
+    pthread_cond_broadcast(&self->ahead_cond);
+    int joinable = self->is_ahead_thread_init;
+    self->is_ahead_thread_init = 0;
+    pthread_mutex_unlock(&self->ahead_mutex);
+    if (joinable)
+        pthread_join(self->ahead_thread, NULL);
+    mlt_frame_close(self->ahead_slot);
+    self->ahead_slot = NULL;
+}
+
+/** Give the real frame the image the worker produced for it. */
+
+static int decode_ahead_adopt(producer_avformat self,
+                              mlt_frame frame,
+                              mlt_frame ahead,
+                              uint8_t **buffer,
+                              mlt_image_format *format,
+                              int *width,
+                              int *height,
+                              int error,
+                              mlt_image_format ahead_format,
+                              int ahead_width,
+                              int ahead_height)
+{
+    mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
+    mlt_properties ahead_properties = MLT_FRAME_PROPERTIES(ahead);
+    int borrowed = mlt_properties_get_data(ahead_properties, "avformat.image_cache", NULL)
+                   || mlt_properties_get_data(ahead_properties, "avformat.conceal_error", NULL);
+    int size = 0;
+    uint8_t *image = mlt_properties_get_data(ahead_properties, "image", &size);
+    int alpha_size = 0;
+    uint8_t *alpha = mlt_properties_get_data(ahead_properties, "alpha", &alpha_size);
+
+    if (borrowed) {
+        // The image belongs to a frame the private frame holds (cache or concealment): keep the
+        // private frame alive with the real one, as the cache hit path does with its frame.
+        if (alpha)
+            mlt_frame_set_alpha(frame, alpha, alpha_size, NULL);
+        if (image)
+            mlt_frame_set_image(frame, image, size, NULL);
+    } else {
+        // The private frame owns the buffers (mlt_pool): move them, without a copy. Setting the
+        // same pointer with a NULL destructor releases ownership (mlt_property_set_data).
+        if (alpha) {
+            mlt_frame_set_alpha(ahead, alpha, alpha_size, NULL);
+            mlt_frame_set_alpha(frame, alpha, alpha_size, mlt_pool_release);
+        }
+        if (image) {
+            mlt_frame_set_image(ahead, image, size, NULL);
+            mlt_frame_set_image(frame, image, size, mlt_pool_release);
+        }
+    }
+    if (image)
+        *buffer = image;
+    *format = ahead_format;
+    // Without a picture the size is not set: keep the requested one for the test image.
+    if (ahead_width > 0 && ahead_height > 0) {
+        *width = ahead_width;
+        *height = ahead_height;
+    }
+    mlt_properties_pass_list(frame_properties,
+                             ahead_properties,
+                             "format colorspace color_primaries full_range progressive "
+                             "top_field_first");
+    if (borrowed)
+        mlt_properties_set_data(frame_properties,
+                                "avformat.decode_ahead",
+                                ahead,
+                                0,
+                                (mlt_destructor) mlt_frame_close,
+                                NULL);
+    else
+        mlt_frame_close(ahead);
+    return error;
+}
+
+/** Whether making an image of \p format from this source is more than copying its planes.
+ * The caller holds video_mutex.
+ */
+
+static int decode_ahead_pays(producer_avformat self,
+                             mlt_image_format format,
+                             int dst_colorspace,
+                             int dst_full_range)
+{
+    if (decode_ahead_mode() > 1)
+        return 1;
+
+    int src_pix_fmt = self->vfilter_out
+                          ? av_buffersink_get_format(self->vfilter_out)
+                          : self->video_format->streams[self->video_index]->codecpar->format;
+    pick_av_pixel_format(&src_pix_fmt, self->full_range);
+
+    switch (format) {
+    case mlt_image_rgb:
+        return src_pix_fmt != AV_PIX_FMT_RGB24;
+    case mlt_image_rgba:
+        return src_pix_fmt != AV_PIX_FMT_RGBA;
+    case mlt_image_rgba64:
+        return src_pix_fmt != AV_PIX_FMT_RGBA64LE;
+    default:
+        break;
+    }
+
+    // As in convert_image() and the plane copy shortcut of convert_image_yuvp().
+    int dst_pix_fmt = format == mlt_image_yuv420p     ? AV_PIX_FMT_YUV420P
+                      : format == mlt_image_yuv420p10 ? AV_PIX_FMT_YUV420P10LE
+                      : format == mlt_image_yuv444p10 ? AV_PIX_FMT_YUV444P10LE
+                      : format == mlt_image_yuv422p16 ? AV_PIX_FMT_YUV422P16LE
+                                                      : AV_PIX_FMT_YUYV422;
+    return src_pix_fmt != dst_pix_fmt || self->yuv_colorspace != dst_colorspace
+           || self->full_range != dst_full_range;
+}
+
+static int producer_get_image_ahead(producer_avformat self,
+                                    mlt_frame frame,
+                                    uint8_t **buffer,
+                                    mlt_image_format *format,
+                                    int *width,
+                                    int *height,
+                                    int writable)
+{
+    mlt_producer producer = self->parent;
+    mlt_position position = mlt_frame_original_position(frame);
+    struct decode_ahead_key key;
+    decode_ahead_make_key(self, frame, position, *format, &key);
+    mlt_image_format requested_format = *format;
+
+    // Take the finished job, waiting for a running one (it may be ours).
+    mlt_frame ahead = NULL;
+    mlt_frame stale = NULL;
+    int ahead_error = 1;
+    mlt_image_format ahead_format = mlt_image_none;
+    int ahead_width = 0;
+    int ahead_height = 0;
+    int same_position_mismatch = 0;
+    pthread_mutex_lock(&self->ahead_mutex);
+    // The last position again (a second use of the frame): the job or image of the next one
+    // stays good, and the image cache serves the repeat without touching the decoder.
+    int repeat = position == self->ahead_last_position;
+    if (self->ahead_state == DECODE_AHEAD_PENDING && !repeat)
+        self->ahead_state = DECODE_AHEAD_IDLE; // not started: cancel
+    while (self->ahead_state != DECODE_AHEAD_IDLE)
+        pthread_cond_wait(&self->ahead_cond, &self->ahead_mutex);
+    repeat = repeat && self->ahead_slot && self->ahead_slot_key.position == position + 1;
+    if (self->ahead_slot && !repeat) {
+        if (decode_ahead_key_equal(&self->ahead_slot_key, &key)) {
+            ahead = self->ahead_slot;
+            ahead_error = self->ahead_slot_error;
+            ahead_format = self->ahead_slot_format;
+            ahead_width = self->ahead_slot_width;
+            ahead_height = self->ahead_slot_height;
+        } else {
+            stale = self->ahead_slot;
+            same_position_mismatch = self->ahead_slot_key.position == position;
+        }
+        self->ahead_slot = NULL;
+    }
+    pthread_mutex_unlock(&self->ahead_mutex);
+    mlt_frame_close(stale);
+    stale = NULL;
+
+    if (ahead || same_position_mismatch) {
+        // Producer state changes after the job ran invalidate it, as they would the image cache.
+        mlt_service_lock(MLT_PRODUCER_SERVICE(producer));
+        pthread_mutex_lock(&self->video_mutex);
+        if (ahead
+            && (self->reset_image_cache
+                || (self->autorotate && self->video_index != -1 && self->video_format
+                    && get_rotation(MLT_PRODUCER_PROPERTIES(producer),
+                                    self->video_format->streams[self->video_index])
+                           != self->rotation))) {
+            stale = ahead;
+            ahead = NULL;
+        } else if (same_position_mismatch) {
+            // The job cached this position converted for other inputs, and the image cache keys
+            // on format only: drop it so the synchronous path cannot return it.
+            self->reset_image_cache = 1;
+        }
+        pthread_mutex_unlock(&self->video_mutex);
+        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+        mlt_frame_close(stale);
+    }
+
+    int error;
+    if (ahead)
+        error = decode_ahead_adopt(self,
+                                   frame,
+                                   ahead,
+                                   buffer,
+                                   format,
+                                   width,
+                                   height,
+                                   ahead_error,
+                                   ahead_format,
+                                   ahead_width,
+                                   ahead_height);
+    else
+        error = producer_get_image_impl(self, frame, buffer, format, width, height, writable, 0);
+
+    // Kick the next frame if the access pattern is sequential.
+    mlt_position next = position + 1;
+    pthread_mutex_lock(&self->ahead_mutex);
+    int sequential = position == self->ahead_last_position + 1;
+    self->ahead_last_position = position;
+    pthread_mutex_unlock(&self->ahead_mutex);
+    int eligible = 0;
+    // A picture that was not decoded for this frame is held or repeated: there is nothing to decode
+    // ahead, and the synchronous path shares it (get_cached_picture).
+    mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
+    int held = mlt_properties_get_data(frame_properties, "avformat.image_cache", NULL)
+               || mlt_properties_get_data(frame_properties, "avformat.conceal_error", NULL)
+               || mlt_properties_get_data(frame_properties, "avformat.decode_ahead", NULL);
+    if (!error && sequential && !held && next < mlt_producer_get_length(producer)) {
+        mlt_service_lock(MLT_PRODUCER_SERVICE(producer));
+        pthread_mutex_lock(&self->video_mutex);
+        eligible = self->video_seekable && self->video_index >= 0 && self->video_format
+                   && !is_album_art(self) && !self->hwaccel.device_ctx
+                   && decode_ahead_pays(self,
+                                        *format,
+                                        requested_format == mlt_image_none ? self->yuv_colorspace
+                                                                           : key.dst_colorspace,
+                                        requested_format == mlt_image_none ? self->full_range
+                                                                           : key.dst_full_range);
+        pthread_mutex_unlock(&self->video_mutex);
+        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+    }
+    if (eligible) {
+        struct decode_ahead_key job;
+        decode_ahead_make_key(self, frame, next, requested_format, &job);
+        pthread_mutex_lock(&self->ahead_mutex);
+        if (!self->ahead_disabled && !self->ahead_stop && self->ahead_state == DECODE_AHEAD_IDLE) {
+            if (!self->is_ahead_thread_init) {
+                if (pthread_create(&self->ahead_thread, NULL, decode_ahead_worker, self) == 0)
+                    self->is_ahead_thread_init = 1;
+            }
+            if (self->is_ahead_thread_init) {
+                self->ahead_job = job;
+                self->ahead_state = DECODE_AHEAD_PENDING;
+                pthread_cond_broadcast(&self->ahead_cond);
+            }
+        }
+        pthread_mutex_unlock(&self->ahead_mutex);
+    }
+    return error;
+}
+
+static int producer_get_image(mlt_frame frame,
+                              uint8_t **buffer,
+                              mlt_image_format *format,
+                              int *width,
+                              int *height,
+                              int writable)
+{
+    producer_avformat self = mlt_frame_pop_service(frame);
+    if (self->is_ahead_init)
+        return producer_get_image_ahead(self, frame, buffer, format, width, height, writable);
+    return producer_get_image_impl(self, frame, buffer, format, width, height, writable, 0);
 }
 
 /** Process properties as AVOptions and apply to AV context obj
@@ -4847,6 +5319,9 @@ static void producer_avformat_close(producer_avformat self)
 {
     mlt_log_debug(NULL, "producer_avformat_close\n");
 
+    // Decode ahead: the worker uses everything below, stop it first.
+    decode_ahead_stop(self);
+
     pthread_mutex_lock(&self->close_mutex);
     if (self->parent && self->parent->close)
         mlt_events_disconnect(MLT_PRODUCER_PROPERTIES(self->parent), self);
@@ -4906,6 +5381,10 @@ static void producer_avformat_close(producer_avformat self)
         pthread_mutex_destroy(&self->open_mutex);
         pthread_mutex_destroy(&self->close_mutex);
     }
+    if (self->is_ahead_init) {
+        pthread_mutex_destroy(&self->ahead_mutex);
+        pthread_cond_destroy(&self->ahead_cond);
+    }
 
     // Cleanup the packet queues
     AVPacket *pkt;
@@ -4929,6 +5408,16 @@ static void producer_avformat_close(producer_avformat self)
 
 static void producer_close(mlt_producer parent)
 {
+    // Decode ahead: a running job uses the parent; finish it and allow no new ones.
+    if (decode_ahead_mode()) {
+        mlt_cache_item ahead_item = mlt_service_cache_get(MLT_PRODUCER_SERVICE(parent),
+                                                          "producer_avformat");
+        producer_avformat ahead_self = mlt_cache_item_data(ahead_item, NULL);
+        if (ahead_self)
+            decode_ahead_quiesce(ahead_self, 1);
+        mlt_cache_item_close(ahead_item);
+    }
+
     // Remove this instance from the cache
     mlt_service_cache_purge(MLT_PRODUCER_SERVICE(parent));
 
