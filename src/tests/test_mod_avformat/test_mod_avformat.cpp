@@ -405,6 +405,60 @@ private Q_SLOTS:
         QCOMPARE(centerColor(filmClip, 1), 1);
     }
 
+    void HoldStartsPastLastFrame_data()
+    {
+        QTest::addColumn<QString>("file");
+        QTest::addColumn<QString>("vcodec");
+        QTest::newRow("intra") << "hold.mov" << "mjpeg";
+        QTest::newRow("inter") << "hold.mkv" << "mpeg2video";
+        QTest::newRow("transport stream") << "hold.ts" << "mpeg2video";
+    }
+
+    void HoldStartsPastLastFrame()
+    {
+        QFETCH(QString, file);
+        QFETCH(QString, vcodec);
+        Profile profile;
+        setSquare(profile);
+        profile.set_frame_rate(25, 1);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray path = dir.filePath(file).toUtf8();
+        {
+            // Red, and blue for the last frame only
+            Producer red(profile, "color", "red");
+            Producer blue(profile, "color", "blue");
+            Playlist playlist(profile);
+            playlist.append(red, 0, 98);
+            playlist.append(blue, 0, 0);
+            Consumer encoder(profile, "avformat", path.constData());
+            encoder.set("vcodec", vcodec.toUtf8().constData());
+            encoder.set("an", 1);
+            encoder.set("g", 200);
+            encoder.set("qscale", 2);
+            encoder.set("real_time", 0);
+            encoder.set("terminate_on_pause", 1);
+            encoder.connect(playlist);
+            encoder.run();
+        }
+        // The first image a producer is asked for is past its file's end
+        for (int position : {100, 101, 150, 1500}) {
+            Producer clip(profile, "avformat", path.constData());
+            QVERIFY(clip.is_valid());
+            clip.set("length", 5000);
+            clip.set("out", 4999);
+            QCOMPARE(centerColor(clip, position), 1);
+            QCOMPARE(centerColor(clip, position + 1), 1);
+        }
+        // An earlier image must not be held in place of the last one
+        Producer clip(profile, "avformat", path.constData());
+        clip.set("length", 5000);
+        clip.set("out", 4999);
+        QCOMPARE(centerColor(clip, 10), 0);
+        QCOMPARE(centerColor(clip, 1500), 1);
+        QCOMPARE(centerColor(clip, 10), 0);
+    }
+
     void DeinterlacerSourceDiscontinuity()
     {
         Profile profile;

@@ -1880,6 +1880,71 @@ static void find_first_pts(producer_avformat self, int video_index)
     av_seek_frame(context, -1, 0, AVSEEK_FLAG_BACKWARD);
 }
 
+/** Seek the video stream and drop what was read and decoded before.
+ *
+ * The caller holds packets_mutex.
+ */
+
+static void seek_and_flush_video(producer_avformat self,
+                                 int64_t timestamp,
+                                 enum AVDiscard skip_loop_filter)
+{
+    self->video_codec->skip_loop_filter = skip_loop_filter;
+    av_seek_frame(self->video_format, self->video_index, timestamp, AVSEEK_FLAG_BACKWARD);
+
+    // flush any pictures still in decode buffer
+    avcodec_flush_buffers(self->video_codec);
+    self->video_send_result = 0;
+
+    // let packets_worker know we handled EOF
+    if (self->packets_thread_ret == AVERROR_EOF) {
+        self->packets_thread_ret = 0;
+    }
+
+    // empty vpackets
+    while (mlt_deque_count(self->vpackets) > 0) {
+        AVPacket *tmp = (AVPacket *) mlt_deque_pop_front(self->vpackets);
+        av_packet_free(&tmp);
+    }
+
+    pthread_cond_signal(&self->packets_cond);
+
+    // Remove the cached info relating to the previous position
+    self->current_position = POSITION_INVALID;
+    self->last_position = POSITION_INVALID;
+    self->last_source_index = POSITION_INVALID;
+    av_frame_unref(self->video_frame);
+}
+
+/** Seek to some seconds before the end of the video stream.
+ *
+ * For containers that cannot find the last key frame when seeking past the end (MPEG-TS).
+ * The caller holds packets_mutex.
+ * \return true if that is the start of the stream, so there is nothing further back
+ */
+
+static int seek_video_before_end(producer_avformat self, double requested_seconds, double back)
+{
+    AVFormatContext *context = self->video_format;
+    AVStream *stream = context->streams[self->video_index];
+    double time_base = av_q2d(self->video_time_base);
+    double seconds = requested_seconds;
+    int64_t timestamp = 0;
+
+    if (stream->duration != AV_NOPTS_VALUE)
+        seconds = FFMIN(seconds, stream->duration * time_base);
+    else if (context->duration != AV_NOPTS_VALUE)
+        seconds = FFMIN(seconds, (double) context->duration / AV_TIME_BASE);
+    seconds -= back;
+    if (seconds > 0.0 && time_base > 0.0) {
+        timestamp = seconds / time_base;
+        if (self->first_pts != AV_NOPTS_VALUE)
+            timestamp += self->first_pts;
+    }
+    seek_and_flush_video(self, timestamp, AVDISCARD_NONE);
+    return timestamp == 0;
+}
+
 static int seek_video(producer_avformat self,
                       mlt_position position,
                       int64_t req_position,
@@ -1933,31 +1998,7 @@ static int seek_video(producer_avformat self,
                           self->last_position);
 
             // Seek to the timestamp
-            self->video_codec->skip_loop_filter = AVDISCARD_NONREF;
-            av_seek_frame(context, self->video_index, timestamp, AVSEEK_FLAG_BACKWARD);
-
-            // flush any pictures still in decode buffer
-            avcodec_flush_buffers(self->video_codec);
-            self->video_send_result = 0;
-
-            // let packets_worker know we handled EOF
-            if (self->packets_thread_ret == AVERROR_EOF) {
-                self->packets_thread_ret = 0;
-            }
-
-            // empty vpackets
-            while (mlt_deque_count(self->vpackets) > 0) {
-                AVPacket *tmp = (AVPacket *) mlt_deque_pop_front(self->vpackets);
-                av_packet_free(&tmp);
-            }
-
-            pthread_cond_signal(&self->packets_cond);
-
-            // Remove the cached info relating to the previous position
-            self->current_position = POSITION_INVALID;
-            self->last_position = POSITION_INVALID;
-            self->last_source_index = POSITION_INVALID;
-            av_frame_unref(self->video_frame);
+            seek_and_flush_video(self, timestamp, AVDISCARD_NONREF);
         }
     }
     pthread_mutex_unlock(&self->packets_mutex);
@@ -2828,6 +2869,10 @@ static int producer_get_image(mlt_frame frame,
     uint8_t *alpha = NULL;
     int got_picture = 0;
     int image_size = 0;
+    // The last picture and undecoded packet before the requested position. If the stream ends
+    // first, they are what the producer holds.
+    AVFrame *held_frame = NULL;
+    AVPacket *held_packet = NULL;
     mlt_profile profile = mlt_service_profile(MLT_PRODUCER_SERVICE(self->parent));
     int dst_colorspace = (*format == mlt_image_none) ? self->yuv_colorspace : profile->colorspace;
     const char *dst_color_range = mlt_properties_get(frame_properties, "consumer.color_range");
@@ -2954,6 +2999,8 @@ static int producer_get_image(mlt_frame frame,
         }
     } else {
         int64_t int_position = 0;
+        int64_t held_position = 0;
+        double seek_back = 2.0;
         int decode_errors = 0;
 
         // Construct an AVFrame for YUV422 conversion
@@ -2969,6 +3016,7 @@ static int producer_get_image(mlt_frame frame,
         }
 
         while (!got_picture && ignore_send_packet_result(self->video_send_result)) {
+            int decode_held = 0;
             if (self->video_send_result != AVERROR(EAGAIN)) {
                 // Read a packet
                 if (self->pkt.stream_index == self->video_index)
@@ -3008,9 +3056,15 @@ static int producer_get_image(mlt_frame frame,
                                       "Exiting with error due to disconnected source.\n");
                         exit(EXIT_FAILURE);
                     }
-                    // Send null packets to drain decoder.
-                    self->pkt.size = 0;
-                    self->pkt.data = NULL;
+                    if (held_packet && held_packet->data) {
+                        // The stream ended before the requested position: decode its last packet.
+                        av_packet_move_ref(&self->pkt, held_packet);
+                        decode_held = 1;
+                    } else {
+                        // Send null packets to drain decoder.
+                        self->pkt.size = 0;
+                        self->pkt.data = NULL;
+                    }
                 }
                 pthread_mutex_unlock(&self->packets_mutex);
             }
@@ -3058,7 +3112,7 @@ static int producer_get_image(mlt_frame frame,
                 self->last_position = int_position;
 
                 // Decode the image
-                if (must_decode || int_position >= req_position || !self->pkt.data) {
+                if (must_decode || int_position >= req_position || !self->pkt.data || decode_held) {
 #if LIBAVCODEC_VERSION_MAJOR < 61
                     self->video_codec->reordered_opaque = int_position;
 #endif
@@ -3143,6 +3197,13 @@ static int producer_get_image(mlt_frame frame,
                             decode_errors = 0;
                         }
                     }
+                } else {
+                    if (!held_packet)
+                        held_packet = av_packet_alloc();
+                    if (held_packet) {
+                        av_packet_unref(held_packet);
+                        av_packet_ref(held_packet, &self->pkt);
+                    }
                 }
 
                 if (got_picture) {
@@ -3179,12 +3240,49 @@ static int producer_get_image(mlt_frame frame,
                         self->last_source_index = int_position;
                     }
 
-                    if (int_position < req_position)
+                    if (int_position < req_position) {
                         got_picture = 0;
-                    else if (int_position >= req_position)
+                        if (!held_frame)
+                            held_frame = av_frame_alloc();
+                        if (held_frame) {
+                            av_frame_unref(held_frame);
+                            av_frame_move_ref(held_frame, self->video_frame);
+                            held_position = int_position;
+                        }
+                    } else if (int_position >= req_position)
                         self->video_codec->skip_loop_filter = AVDISCARD_NONE;
                 } else if (!self->pkt.data) // draining decoder with null packets
                 {
+                    if (held_frame && held_frame->buf[0]) {
+                        int64_t held_pts = best_pts(self, held_frame->pts, held_frame->pkt_dts);
+                        if (must_decode && self->video_seekable && held_pts != AV_NOPTS_VALUE
+                            && self->video_codec->skip_loop_filter != AVDISCARD_NONE) {
+                            // The seek turned the loop filter off up to the requested position,
+                            // which does not exist. Decode the last picture again with it on.
+                            if (preseek && av_q2d(self->video_time_base) != 0)
+                                held_pts -= 2 / av_q2d(self->video_time_base);
+                            av_frame_unref(held_frame);
+                            pthread_mutex_lock(&self->packets_mutex);
+                            seek_and_flush_video(self, FFMAX(held_pts, 0), AVDISCARD_NONE);
+                            pthread_mutex_unlock(&self->packets_mutex);
+                            continue;
+                        }
+                        // The stream ended before the requested position: hold its last picture.
+                        av_frame_unref(self->video_frame);
+                        av_frame_move_ref(self->video_frame, held_frame);
+                        int_position = held_position;
+                        got_picture = 1;
+                    } else if (self->video_seekable && seek_back > 0.0
+                               && self->current_position == POSITION_INVALID) {
+                        // Nothing decoded since the seek: it landed after the last key frame.
+                        pthread_mutex_lock(&self->packets_mutex);
+                        if (seek_video_before_end(self, source_seconds, seek_back))
+                            seek_back = 0.0;
+                        else
+                            seek_back *= 4.0;
+                        pthread_mutex_unlock(&self->packets_mutex);
+                        continue;
+                    }
                     self->video_send_result = -1;
                 }
                 mlt_log_debug(MLT_PRODUCER_SERVICE(producer),
@@ -3334,6 +3432,9 @@ static int producer_get_image(mlt_frame frame,
                                     NULL);
             *format = mlt_properties_get_int(orig_props, "format");
             set_image_size(self, width, height);
+            // The image is already converted: label it as such, as for the image cache above.
+            mlt_properties_pass_list(frame_properties, orig_props, "colorspace color_primaries");
+            mlt_properties_set_int(frame_properties, "full_range", dst_full_range);
             got_picture = 1;
         }
     }
@@ -3342,6 +3443,8 @@ static int producer_get_image(mlt_frame frame,
     self->video_expected = position + 1;
 
 exit_get_image:
+    av_frame_free(&held_frame);
+    av_packet_free(&held_packet);
     pthread_mutex_unlock(&self->video_mutex);
 
     mlt_properties_set_int(frame_properties, "progressive", self->progressive);
