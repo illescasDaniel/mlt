@@ -124,7 +124,7 @@ glsl_texture GlslManager::get_texture(int width, int height, GLint internal_form
     lock();
     for (int i = 0; i < texture_list.count(); ++i) {
         glsl_texture tex = (glsl_texture) texture_list.peek(i);
-        if (!tex->used && (tex->width == width) && (tex->height == height)
+        if (!__atomic_load_n(&tex->used, __ATOMIC_ACQUIRE) && (tex->width == width) && (tex->height == height)
             && (tex->internal_format == internal_format)) {
             glBindTexture(GL_TEXTURE_2D, tex->texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -174,7 +174,8 @@ glsl_texture GlslManager::get_texture(int width, int height, GLint internal_form
 void GlslManager::release_texture(glsl_texture texture)
 {
 #if USE_TEXTURE_POOL
-    texture->used = 0;
+    // Called on any thread that closes a frame, without the lock.
+    __atomic_store_n(&texture->used, 0, __ATOMIC_RELEASE);
 #else
     GlslManager *g = GlslManager::get_instance();
     g->lock();
