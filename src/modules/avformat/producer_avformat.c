@@ -38,6 +38,7 @@
 #include <framework/mlt_producer.h>
 #include <framework/mlt_profile.h>
 #include <framework/mlt_slices.h>
+#include <framework/mlt_still_private.h>
 
 // ffmpeg Header files
 #include <libavcodec/avcodec.h>
@@ -132,6 +133,11 @@ struct producer_avformat_s
     int is_thread_init;
     AVRational video_time_base;
     avformat_conceal conceal; // last good picture for video error concealment
+    // MLT_STILL_UPLOAD_ONCE: the cached picture that several frames in a row asked for
+    mlt_frame held_picture;
+    mlt_position held_key;
+    int held_shown;
+    int64_t held_tag;
     AVFilterGraph *vfilter_graph;
     AVFilterContext *vfilter_in;
     AVFilterContext *vfilter_out;
@@ -2842,6 +2848,67 @@ static void init_cache(mlt_properties properties, mlt_cache *cache)
         mlt_cache_set_size(*cache, cache_size);
 }
 
+// The image stays the held frame's, which the borrowing frame keeps a reference on.
+static void lent_image_release(void *image) {}
+
+static void held_picture_clear(producer_avformat self)
+{
+    mlt_frame_close(self->held_picture);
+    self->held_picture = NULL;
+    self->held_shown = 0;
+}
+
+/** Get a picture from the image cache, for \p frame to borrow its image.
+ *
+ * The cache gives a copy each time. A clip that is held on its last picture asks for the same one
+ * for every frame, so with MLT_STILL_UPLOAD_ONCE it is copied once and shared by those frames, if
+ * nothing but movit reads it. Its identity lets movit upload it once too.
+ *
+ * \param key the picture's position in the cache
+ * \param[out] release the destructor for the borrowed image
+ * \return a frame to close, or NULL
+ */
+
+static mlt_frame get_cached_picture(producer_avformat self,
+                                    mlt_frame frame,
+                                    mlt_position key,
+                                    mlt_image_format requested_format,
+                                    int writable,
+                                    mlt_destructor *release)
+{
+    static int64_t generation = 0;
+    mlt_properties properties = MLT_FRAME_PROPERTIES(frame);
+
+    *release = NULL;
+    if (!mlt_still_upload_once() || writable
+        || (requested_format != mlt_image_none && requested_format != mlt_image_movit)
+        || mlt_properties_get_int(properties, MLT_STILL_DIRTY)
+        || !mlt_properties_get_data(mlt_global_properties(), "glslManager", NULL))
+        return mlt_cache_get_frame(self->image_cache, key);
+
+    if (!self->held_shown || self->held_key != key) {
+        mlt_frame picture = mlt_cache_get_frame(self->image_cache, key);
+        if (picture) {
+            held_picture_clear(self);
+            self->held_key = key;
+            self->held_shown = 1;
+        }
+        return picture;
+    }
+    if (!self->held_picture) {
+        self->held_picture = mlt_cache_get_frame(self->image_cache, key);
+        // Apart from the numbers that producer_qimage gives.
+        self->held_tag = __sync_add_and_fetch(&generation, 1) | ((int64_t) 1 << 62);
+    }
+    if (self->held_picture) {
+        mlt_properties_inc_ref(MLT_FRAME_PROPERTIES(self->held_picture));
+        mlt_properties_set_int64(properties, MLT_STILL_TAG, self->held_tag);
+        *release = lent_image_release;
+        mlt_properties_set_data(properties, MLT_STILL_RELEASE, (void *) *release, 0, NULL, NULL);
+    }
+    return self->held_picture;
+}
+
 /** Get an image from a frame.
 */
 
@@ -2853,9 +2920,9 @@ static int producer_get_image(mlt_frame frame,
                               int writable)
 {
     // Get the producer
-    (void) writable; // unused
     producer_avformat self = mlt_frame_pop_service(frame);
     mlt_producer producer = self->parent;
+    const mlt_image_format requested_format = *format;
 
     // Get the properties from the frame
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
@@ -2893,6 +2960,7 @@ static int producer_get_image(mlt_frame frame,
     if (self->reset_image_cache) {
         self->reset_image_cache = 0;
         avformat_conceal_detach(&self->conceal, self->image_cache);
+        held_picture_clear(self);
         mlt_cache_close(self->image_cache);
         self->image_cache = NULL;
         av_frame_free(&self->video_frame);
@@ -2917,7 +2985,9 @@ static int producer_get_image(mlt_frame frame,
         init_cache(properties, &self->image_cache);
     }
     if (self->image_cache) {
-        mlt_frame original = mlt_cache_get_frame(self->image_cache, position);
+        mlt_destructor release;
+        mlt_frame original
+            = get_cached_picture(self, frame, position, *format, writable, &release);
         if (original
             && (*format == mlt_image_none
                 || *format == mlt_properties_get_int(MLT_FRAME_PROPERTIES(original), "format"))) {
@@ -2928,7 +2998,7 @@ static int producer_get_image(mlt_frame frame,
             if (*buffer)
                 mlt_frame_set_alpha(frame, *buffer, size, NULL);
             *buffer = mlt_properties_get_data(orig_props, "image", &size);
-            mlt_frame_set_image(frame, *buffer, size, NULL);
+            mlt_frame_set_image(frame, *buffer, size, release);
             mlt_properties_set_data(frame_properties,
                                     "avformat.image_cache",
                                     original,
@@ -3414,7 +3484,16 @@ static int producer_get_image(mlt_frame frame,
                                 position);
     } else {
         // Use last known good frame if there was a decoding failure.
-        mlt_frame original = avformat_conceal_fetch(&self->conceal, self->image_cache);
+        mlt_destructor release = NULL;
+        mlt_frame original = !self->conceal.owned && self->image_cache
+                                     && self->conceal.cache_position >= 0
+                                 ? get_cached_picture(self,
+                                                      frame,
+                                                      self->conceal.cache_position,
+                                                      requested_format,
+                                                      writable,
+                                                      &release)
+                                 : avformat_conceal_fetch(&self->conceal, self->image_cache);
         if (original) {
             mlt_properties orig_props = MLT_FRAME_PROPERTIES(original);
             int size = 0;
@@ -3423,7 +3502,7 @@ static int producer_get_image(mlt_frame frame,
             if (*buffer)
                 mlt_frame_set_alpha(frame, *buffer, size, NULL);
             *buffer = mlt_properties_get_data(orig_props, "image", &size);
-            mlt_frame_set_image(frame, *buffer, size, NULL);
+            mlt_frame_set_image(frame, *buffer, size, release);
             mlt_properties_set_data(frame_properties,
                                     "avformat.conceal_error",
                                     original,
@@ -4814,6 +4893,7 @@ static void producer_avformat_close(producer_avformat self)
     self->hwaccel.filters_initialized = 0;
 
     // Cleanup caches.
+    held_picture_clear(self);
     mlt_cache_close(self->image_cache);
     mlt_cache_close(self->audio_cache);
     avformat_conceal_close(&self->conceal);
