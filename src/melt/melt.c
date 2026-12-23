@@ -441,6 +441,14 @@ void report_progress(
     }
 }
 
+// on_fatal_error() marks the consumer, everything else the producer.
+static int is_done(mlt_producer producer, mlt_consumer consumer)
+{
+    return mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(producer), "done")
+           || mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error")
+           || mlt_consumer_is_stopped(consumer);
+}
+
 static void transport(mlt_producer producer, mlt_consumer consumer)
 {
     mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
@@ -450,7 +458,7 @@ static void transport(mlt_producer producer, mlt_consumer consumer)
     struct timespec tm = {0, 40000000};
     int last_position = 0;
 
-    if (mlt_properties_get_int(properties, "done") == 0 && !mlt_consumer_is_stopped(consumer)) {
+    if (!is_done(producer, consumer)) {
         if (!silent && !progress) {
             if (!is_getc)
                 term_init();
@@ -476,8 +484,7 @@ static void transport(mlt_producer producer, mlt_consumer consumer)
                     "+---------------------------------------------------------------------+\n");
         }
 
-        while (mlt_properties_get_int(properties, "done") == 0
-               && !mlt_consumer_is_stopped(consumer)) {
+        while (!is_done(producer, consumer)) {
             int value = (silent || progress || is_getc) ? -1 : term_read();
             if (is_getc) {
                 value = getc(stdin);

@@ -27,6 +27,7 @@
 #include "mlt_producer.h"
 #include "mlt_profile.h"
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -619,7 +620,10 @@ int mlt_consumer_put_frame(mlt_consumer self, mlt_frame frame)
             gettimeofday(&now, NULL);
             tm.tv_sec = now.tv_sec + 1;
             tm.tv_nsec = now.tv_usec * 1000;
-            pthread_cond_timedwait(&priv->put_cond, &priv->put_mutex, &tm);
+            // A consumer that stopped by itself, such as after an error, takes no more frames.
+            if (pthread_cond_timedwait(&priv->put_cond, &priv->put_mutex, &tm) == ETIMEDOUT
+                && mlt_consumer_is_stopped(self))
+                break;
         }
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(self), "put_pending", 0);
         if (priv->put_active && priv->put == NULL)

@@ -52,6 +52,7 @@ mlt_consumer consumer_multi_init(mlt_profile profile,
 
         // Init state
         mlt_properties_set_int(properties, "joined", 1);
+        mlt_events_register(properties, "consumer-fatal-error");
 
         // Assign callbacks
         consumer->close = consumer_close;
@@ -168,6 +169,12 @@ static void on_frame_show(void *dummy, mlt_properties properties, mlt_event_data
     mlt_events_fire(properties, "consumer-frame-show", event_data);
 }
 
+// A nested consumer that fails ends the render: nothing would take the frames any more.
+static void on_fatal_error(mlt_properties owner, mlt_properties properties)
+{
+    mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+}
+
 static mlt_consumer generate_consumer(mlt_consumer consumer, mlt_properties props, int index)
 {
     mlt_profile profile = NULL;
@@ -207,6 +214,11 @@ static mlt_consumer generate_consumer(mlt_consumer consumer, mlt_properties prop
         mlt_properties_inherit(nested_props, props);
 
         attach_normalizers(profile, MLT_CONSUMER_SERVICE(nested));
+
+        mlt_events_listen(nested_props,
+                          properties,
+                          "consumer-fatal-error",
+                          (mlt_listener) on_fatal_error);
 
         // Relay the first available consumer-frame-show event
         mlt_event event = mlt_properties_get_data(properties, "frame-show-event", NULL);

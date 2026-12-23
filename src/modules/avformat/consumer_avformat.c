@@ -1401,7 +1401,7 @@ static int open_video(mlt_properties properties,
 
     int result = codec && avcodec_open2(video_enc, codec, NULL) >= 0;
 
-    if (result >= 0) {
+    if (result) {
 #if LIBAVFORMAT_VERSION_INT < ((58 << 16) + (76 << 8) + 100)
         result = avcodec_copy_context(st->codec, video_enc);
         if (!result) {
@@ -1413,7 +1413,7 @@ static int open_video(mlt_properties properties,
             mlt_log_warning(NULL, "Failed to copy encoder parameters to output video stream\n");
         }
     } else {
-        mlt_log_warning(NULL, "%s: Unable to encode video - disabling video output.\n", __FILE__);
+        mlt_log_warning(NULL, "%s: Unable to encode video.\n", __FILE__);
     }
 
     return result;
@@ -2790,8 +2790,11 @@ static void *consumer_thread(void *arg)
                            enc_ctx->oc,
                            enc_ctx->video_st,
                            video_codec,
-                           enc_ctx->vcodec_ctx))
-            enc_ctx->video_st = NULL;
+                           enc_ctx->vcodec_ctx)) {
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer), "failed to open the video encoder\n");
+            mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+            goto on_fatal_error;
+        }
         for (i = 0; i < MAX_AUDIO_STREAMS && enc_ctx->audio_st[i]; i++) {
             enc_ctx->audio_input_frame_size = open_audio(properties,
                                                          enc_ctx->oc,
