@@ -1,6 +1,6 @@
 /**
  * \file mlt_still_private.h
- * \brief MLT_STILL_UPLOAD_ONCE=1: movit keeps the texture of an unchanged still image
+ * \brief movit keeps the texture of an unchanged picture (MLT_STILL_UPLOAD_ONCE=0 turns it off)
  *
  * Shared by the framework and the qt and movit modules; not part of the API.
  *
@@ -40,7 +40,7 @@ static inline int mlt_still_upload_once(void)
     static int enabled = -1;
     if (enabled < 0) {
         const char *value = getenv("MLT_STILL_UPLOAD_ONCE");
-        enabled = value && atoi(value) > 0;
+        enabled = !value || strcmp(value, "0");
     }
     return enabled;
 }

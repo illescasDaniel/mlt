@@ -1,5 +1,5 @@
 /*
- * cuda_encode.h -- frames that reach NVENC without passing through RAM (MLT_MOVIT_CUDA_ENCODE=1)
+ * cuda_encode.h -- frames that reach NVENC without passing through RAM (MLT_MOVIT_CUDA_ENCODE=0 turns it off)
  * Copyright (C) 2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or

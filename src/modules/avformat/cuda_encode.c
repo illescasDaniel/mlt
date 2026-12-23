@@ -1,5 +1,5 @@
 /*
- * cuda_encode.c -- frames that reach NVENC without passing through RAM (MLT_MOVIT_CUDA_ENCODE=1)
+ * cuda_encode.c -- frames that reach NVENC without passing through RAM (MLT_MOVIT_CUDA_ENCODE=0 turns it off)
  * Copyright (C) 2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or
@@ -25,7 +25,7 @@
 void mlt_avformat_cuda_setup(mlt_properties properties, const AVCodec *codec, AVCodecContext *c)
 {
     if (mlt_cuda_encode_enabled())
-        mlt_log_warning(NULL, "[avformat cuda] built without nv-codec-headers\n");
+        mlt_log_info(NULL, "[avformat cuda] built without nv-codec-headers\n");
 }
 
 AVFrame *mlt_avformat_cuda_frame(mlt_frame frame)

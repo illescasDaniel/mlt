@@ -1,6 +1,6 @@
 /**
  * \file mlt_cuda_surface.h
- * \brief frames that stay on the GPU between movit and NVENC (MLT_MOVIT_CUDA_ENCODE=1)
+ * \brief frames that stay on the GPU between movit and NVENC (MLT_MOVIT_CUDA_ENCODE=0 turns it off)
  *
  * The avformat consumer creates a target (a CUDA context and a small pool of P010 surfaces) and
  * publishes it as its MLT_CUDA_TARGET data property. consumer_qglsl hands it to movit, which
@@ -65,7 +65,7 @@ static inline int mlt_cuda_encode_enabled(void)
     static int enabled = -1;
     if (enabled < 0) {
         const char *value = getenv("MLT_MOVIT_CUDA_ENCODE");
-        enabled = value && !strcmp(value, "1");
+        enabled = !value || strcmp(value, "0");
     }
     return enabled;
 }
