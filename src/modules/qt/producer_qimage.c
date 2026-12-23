@@ -20,6 +20,7 @@
 #include "qimage_wrapper.h"
 #include <framework/mlt_cache.h>
 #include <framework/mlt_events.h>
+#include <framework/mlt_factory.h>
 #include <framework/mlt_producer.h>
 #include <framework/mlt_still_private.h>
 
@@ -214,6 +215,22 @@ static void set_still_tag(producer_qimage self, mlt_frame frame, mlt_destructor 
     mlt_properties_set_data(properties, MLT_STILL_RELEASE, (void *) release, 0, NULL, NULL);
 }
 
+// MLT_STILL_UPLOAD_ONCE: whether the cached image can go on the frame without a copy.
+// Only when movit will read it: movit.crop asks for no particular format and converts
+// to movit itself, the other movit filters ask for movit. Nothing may write into it:
+// no writable request and no service that could write in place.
+static int can_lend_image(mlt_frame frame,
+                          mlt_image_format format,
+                          mlt_image_format requested_format,
+                          int writable)
+{
+    return mlt_still_upload_once() && !writable
+           && (requested_format == mlt_image_none || requested_format == mlt_image_movit)
+           && (format == mlt_image_rgba || format == mlt_image_rgb)
+           && !mlt_properties_get_int(MLT_FRAME_PROPERTIES(frame), MLT_STILL_DIRTY)
+           && mlt_properties_get_data(mlt_global_properties(), "glslManager", NULL);
+}
+
 static int producer_get_image(mlt_frame frame,
                               uint8_t **buffer,
                               mlt_image_format *format,
@@ -227,6 +244,7 @@ static int producer_get_image(mlt_frame frame,
     mlt_properties properties = MLT_FRAME_PROPERTIES(frame);
     producer_qimage self = mlt_properties_get_data(properties, "producer_qimage", NULL);
     mlt_producer producer = &self->parent;
+    mlt_image_format requested_format = *format;
 
     // Use the width and height suggested by the rescale filter because we can do our own scaling.
     if (mlt_properties_get_int(properties, "rescale_width") > 0)
@@ -266,11 +284,19 @@ static int producer_get_image(mlt_frame frame,
             = mlt_image_format_size(self->format, self->current_width, self->current_height, NULL);
         if (enable_caching) {
             // Clone the image and the alpha
-            uint8_t *image_copy = mlt_pool_alloc(image_size);
-            memcpy(image_copy, self->current_image, image_size);
+            uint8_t *image_copy;
+            mlt_destructor release;
+            if (can_lend_image(frame, self->format, requested_format, writable)) {
+                // Not a copy: a reference to the cached image, which is only read.
+                qimage_shared_ref(self->current_image);
+                image_copy = self->current_image;
+                release = qimage_shared_release;
+            } else {
+                image_copy = mlt_pool_alloc(image_size);
+                memcpy(image_copy, self->current_image, image_size);
+                release = mlt_still_upload_once() ? still_copy_release : mlt_pool_release;
+            }
             // Now update properties so we free the copy after
-            mlt_destructor release = mlt_still_upload_once() ? still_copy_release
-                                                             : mlt_pool_release;
             mlt_frame_set_image(frame, image_copy, image_size, release);
             if (mlt_still_upload_once())
                 set_still_tag(self, frame, release);

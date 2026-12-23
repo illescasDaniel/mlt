@@ -25,6 +25,7 @@
 #endif
 
 #include <atomic>
+#include <new>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
@@ -52,6 +53,7 @@ extern "C" {
 
 #include <framework/mlt_cache.h>
 #include <framework/mlt_pool.h>
+#include <framework/mlt_still_private.h>
 
 #ifdef USE_KDE4
 static KComponentData *instance = 0L;
@@ -66,6 +68,37 @@ static void qimage_delete(void *data)
     delete instance;
     instance = 0L;
 #endif
+}
+
+// The reference count of a shared image lives in front of its pixels.
+static const size_t SHARED_HEADER = 64;
+
+static std::atomic<int> *shared_count(void *image)
+{
+    return reinterpret_cast<std::atomic<int> *>(static_cast<uint8_t *>(image) - SHARED_HEADER);
+}
+
+void qimage_shared_ref(uint8_t *image)
+{
+    ++*shared_count(image);
+}
+
+void qimage_shared_release(void *image)
+{
+    if (--*shared_count(image) == 0)
+        mlt_pool_release(shared_count(image));
+}
+
+// A buffer for current_image: release it with qimage_shared_release() when shared.
+static uint8_t *alloc_image(int size, bool shared)
+{
+    if (!shared)
+        return (uint8_t *) mlt_pool_alloc(size);
+    uint8_t *base = (uint8_t *) mlt_pool_alloc(SHARED_HEADER + size);
+    if (!base)
+        return NULL;
+    new (base) std::atomic<int>(1);
+    return base + SHARED_HEADER;
 }
 
 /// Returns frame count or 0 on error
@@ -269,6 +302,10 @@ void refresh_image(producer_qimage self,
         self->current_alpha = NULL;
         self->alpha_size = 0;
 
+        // Only a cached image can be shared; the others are handed to their frame.
+        bool shared = enable_caching && mlt_still_upload_once();
+        mlt_destructor release_image = shared ? qimage_shared_release : mlt_pool_release;
+
         // Convert scaled image to target format (it might be premultiplied after scaling).
         scaled = scaled.convertToFormat(qimageFormat);
 
@@ -281,13 +318,13 @@ void refresh_image(producer_qimage self,
             self->format = mlt_image_rgba;
             scaled = scaled.convertToFormat(QImage::Format_RGBA8888);
             image_size = mlt_image_format_size(self->format, width, height, NULL);
-            self->current_image = (uint8_t *) mlt_pool_alloc(image_size);
+            self->current_image = alloc_image(image_size, shared);
             memcpy(self->current_image, scaled.constBits(), scaled.sizeInBytes());
         } else {
             self->format = mlt_image_rgb;
             scaled = scaled.convertToFormat(QImage::Format_RGB888);
             image_size = mlt_image_format_size(self->format, width, height, NULL);
-            self->current_image = (uint8_t *) mlt_pool_alloc(image_size);
+            self->current_image = alloc_image(image_size, shared);
             for (int y = 0; y < height; y++) {
                 QRgb *values = reinterpret_cast<QRgb *>(scaled.scanLine(y));
                 memcpy(&self->current_image[3 * y * width], values, 3 * width);
@@ -300,7 +337,7 @@ void refresh_image(producer_qimage self,
 
             // First, set the image so it can be converted when we get it
             mlt_frame_replace_image(frame, self->current_image, self->format, width, height);
-            mlt_frame_set_image(frame, self->current_image, image_size, mlt_pool_release);
+            mlt_frame_set_image(frame, self->current_image, image_size, release_image);
 
             // get_image will do the format conversion
             mlt_frame_get_image(frame, &buffer, &format, &width, &height, 0);
@@ -317,7 +354,7 @@ void refresh_image(producer_qimage self,
                 // The converter records the colorspace it produced.
                 self->colorspace = mlt_properties_get_int(properties, "colorspace");
                 image_size = mlt_image_format_size(format, width, height, NULL);
-                self->current_image = (uint8_t *) mlt_pool_alloc(image_size);
+                self->current_image = alloc_image(image_size, shared);
                 memcpy(self->current_image, buffer, image_size);
             }
             if ((buffer = (uint8_t *) mlt_frame_get_alpha_size(frame, &self->alpha_size))) {
@@ -340,7 +377,7 @@ void refresh_image(producer_qimage self,
                                   "qimage.image",
                                   self->current_image,
                                   image_size,
-                                  mlt_pool_release);
+                                  release_image);
             self->image_cache = mlt_service_cache_get(MLT_PRODUCER_SERVICE(producer),
                                                       "qimage.image");
             mlt_cache_item_close(self->alpha_cache);

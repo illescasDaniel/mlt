@@ -52,6 +52,10 @@ struct producer_qimage_s
 
 typedef struct producer_qimage_s *producer_qimage;
 
+// MLT_STILL_UPLOAD_ONCE: the cached images of a still are reference counted, so that a
+// frame can hold one without copying it, also after the cache has dropped it.
+extern void qimage_shared_ref(uint8_t *image);
+extern void qimage_shared_release(void *image);
 extern int refresh_qimage(producer_qimage self, mlt_frame frame, int enable_caching);
 extern void refresh_image(
     producer_qimage, mlt_frame, mlt_image_format, int width, int height, int enable_caching);
