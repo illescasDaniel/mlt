@@ -149,11 +149,17 @@ static int deinterlace_yadif(mlt_frame frame,
         error = mlt_frame_get_image(frame, image, format, width, height, 1);
 
         if (!error && *image && *format == mlt_image_yuv422) {
-            // Get the following frame's image
-            error
-                = mlt_frame_get_image(next_frame, &next_image, format, &next_width, &next_height, 0);
+            // Get the following frame's image. It may ignore the requested format, which must not
+            // change the format reported for the current image.
+            mlt_image_format next_format = mlt_image_yuv422;
+            error = mlt_frame_get_image(next_frame,
+                                        &next_image,
+                                        &next_format,
+                                        &next_width,
+                                        &next_height,
+                                        0);
 
-            if (!error && next_image && *format == mlt_image_yuv422) {
+            if (!error && next_image && next_format == mlt_image_yuv422) {
                 yadif_filter *yadif = init_yadif(*width, *height);
                 if (yadif) {
                     const int order = mlt_properties_get_int(properties, "top_field_first");
