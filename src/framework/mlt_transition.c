@@ -24,6 +24,7 @@
 #include "mlt_frame.h"
 #include "mlt_log.h"
 #include "mlt_producer.h"
+#include "mlt_still_private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -321,8 +322,22 @@ mlt_frame mlt_transition_process(mlt_transition self, mlt_frame a_frame, mlt_fra
 {
     if (self->process == NULL)
         return a_frame;
-    else
-        return self->process(self, a_frame, b_frame);
+    if (mlt_still_upload_once()
+        && !mlt_still_keeps_pixels(
+            mlt_properties_get(MLT_TRANSITION_PROPERTIES(self), "mlt_service"))) {
+        // A get_image that was pushed may write into either image in place.
+        int a_depth = mlt_deque_count(a_frame->stack_image);
+        int b_depth = b_frame ? mlt_deque_count(b_frame->stack_image) : 0;
+        mlt_frame result = self->process(self, a_frame, b_frame);
+        if (mlt_deque_count(a_frame->stack_image) != a_depth
+            || (b_frame && mlt_deque_count(b_frame->stack_image) != b_depth)) {
+            mlt_properties_set_int(MLT_FRAME_PROPERTIES(a_frame), MLT_STILL_DIRTY, 1);
+            if (b_frame)
+                mlt_properties_set_int(MLT_FRAME_PROPERTIES(b_frame), MLT_STILL_DIRTY, 1);
+        }
+        return result;
+    }
+    return self->process(self, a_frame, b_frame);
 }
 
 static int get_image_a(mlt_frame a_frame,

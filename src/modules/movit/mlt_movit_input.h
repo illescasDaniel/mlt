@@ -37,8 +37,11 @@ public:
                        const movit::YCbCrFormat &ycbcr_format,
                        unsigned width,
                        unsigned height);
-    void set_pixel_data(const unsigned char *data);
+    // A still_tag other than 0 identifies the content of data (MLT_STILL_UPLOAD_ONCE).
+    void set_pixel_data(const unsigned char *data, int64_t still_tag = 0);
     void invalidate_pixel_data();
+    // Delete the textures kept for still images. Needs the OpenGL context.
+    static void release_still_textures();
     movit::Input *get_input() { return input; }
 
     // The original pixel format that was used to create this MltInput,
@@ -48,6 +51,11 @@ public:
     unsigned get_height() const { return m_height; }
 
 private:
+    bool attach_still(const unsigned char *data, int64_t still_tag);
+    void detach_still();
+
+    // The texture of a still that the input holds now, or 0.
+    GLuint m_still_texture;
     mlt_image_format m_format;
     GLenum m_gl_type;
     unsigned m_width, m_height;

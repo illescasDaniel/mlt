@@ -19,6 +19,7 @@
 
 #include <assert.h>
 #include <framework/mlt.h>
+#include <framework/mlt_still_private.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -383,13 +384,55 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
     }
 }
 
+// MLT_STILL_UPLOAD_ONCE: the identity of the content of the image that goes into movit,
+// or 0 if unknown: not from a producer that says so, replaced, or possibly written into.
+static int64_t still_tag(mlt_properties properties, mlt_image_format format, const uint8_t *image)
+{
+    if (format != mlt_image_rgba && format != mlt_image_rgb)
+        return 0;
+    if (mlt_properties_get_int(properties, MLT_STILL_DIRTY)
+        || mlt_properties_get_data(properties, "image", NULL) != image)
+        return 0;
+    void *release = (void *) mlt_properties_get_destructor(properties, "image");
+    if (!release || release != mlt_properties_get_data(properties, MLT_STILL_RELEASE, NULL))
+        return 0;
+    return mlt_properties_get_int64(properties, MLT_STILL_TAG);
+}
+
+// The tag travels with the input pixel pointer: a "_movit " data property, so that
+// copy_image_state() carries it along. The value is stored as the pointer itself.
+static void still_tag_key(mlt_producer producer, char *buf, size_t size)
+{
+    snprintf(buf,
+             size,
+             "_movit input tag_%s",
+             mlt_properties_get(MLT_PRODUCER_PROPERTIES(producer), "_unique_id"));
+}
+
+static void set_input_still_tag(mlt_producer producer, mlt_frame frame, int64_t tag)
+{
+    char key[256];
+    still_tag_key(producer, key, sizeof(key));
+    mlt_properties_set_data(MLT_FRAME_PROPERTIES(frame), key, (void *) (intptr_t) tag, 0, NULL, NULL);
+}
+
+static int64_t get_input_still_tag(mlt_producer producer, mlt_frame frame)
+{
+    if (!mlt_still_upload_once())
+        return 0;
+    char key[256];
+    still_tag_key(producer, key, sizeof(key));
+    return (intptr_t) mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), key, NULL);
+}
+
 static void set_movit_parameters(GlslChain *chain, mlt_service service, mlt_frame frame)
 {
     if (service == (mlt_service) -1) {
         mlt_producer producer = mlt_producer_cut_parent(mlt_frame_get_original_producer(frame));
         MltInput *input = chain_input(chain, producer);
         if (input)
-            input->set_pixel_data(GlslManager::get_input_pixel_pointer(producer, frame));
+            input->set_pixel_data(GlslManager::get_input_pixel_pointer(producer, frame),
+                                  get_input_still_tag(producer, frame));
         return;
     }
 
@@ -762,6 +805,9 @@ static int convert_image(mlt_frame frame,
         }
 
         GlslManager::set_input(producer, frame, input);
+        // Before borrow_input_image() renames the "image" property.
+        if (mlt_still_upload_once())
+            set_input_still_tag(producer, frame, still_tag(properties, *format, *image));
         uint8_t *img_copy = borrow_input_image(properties, producer, *format, *image, width, height);
         if (!img_copy)
             img_copy = make_input_copy(*format, *image, width, height);
