@@ -10,6 +10,8 @@ add_library(mltavformat MODULE
   conceal.c
   conceal.h
   consumer_avformat.c
+  cuda_encode.c
+  cuda_encode.h
   # avfilter
   filter_avfilter.c
   link_avdeinterlace.c
@@ -44,6 +46,12 @@ if(MSVC)
   target_link_libraries(mltavformat PRIVATE PThreads4W::PThreads4W msvccompat)
 else()
    target_link_libraries(mltavformat PRIVATE m)
+endif()
+
+# MLT_MOVIT_CUDA_ENCODE (libcuda is loaded at run time through the nv-codec-headers loader)
+if(TARGET PkgConfig::ffnvcodec)
+  target_link_libraries(mltavformat PRIVATE PkgConfig::ffnvcodec ${CMAKE_DL_LIBS})
+  target_compile_definitions(mltavformat PRIVATE HAVE_FFNVCODEC)
 endif()
 
 if(WIN32)

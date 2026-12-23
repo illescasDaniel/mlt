@@ -21,6 +21,7 @@
  */
 
 #include "mlt_frame.h"
+#include "mlt_cuda_surface.h"
 #include "mlt_factory.h"
 #include "mlt_image.h"
 #include "mlt_log.h"
@@ -504,6 +505,15 @@ static int get_image_from_service(mlt_frame self,
 #define MOVIT_DEFER_CONVERT "_movit_defer_convert"
 #define MOVIT_DEFERRED "_movit_deferred_420"
 
+// A frame whose image stayed on the GPU (MLT_MOVIT_CUDA_ENCODE, see mlt_cuda_surface.h).
+static int is_cuda_image(mlt_properties properties, mlt_image_format format)
+{
+    const char *type = format == mlt_image_private
+                           ? mlt_properties_get(properties, "mlt_image_private")
+                           : NULL;
+    return type && !strcmp(type, MLT_CUDA_IMAGE);
+}
+
 static pthread_once_t deferred_readback_once = PTHREAD_ONCE_INIT;
 static int deferred_readback_enabled = 0;
 
@@ -576,6 +586,10 @@ int mlt_frame_get_image(mlt_frame self,
                 && mlt_properties_get_int(MLT_FRAME_PROPERTIES(defer_source), MOVIT_DEFERRED)) {
                 // The source stopped at yuv444p10 on purpose; the consumer converts it.
                 mlt_properties_set_int(properties, MOVIT_DEFERRED, 1);
+            } else if (defer && is_cuda_image(properties, *format)
+                       && !mlt_properties_get_int(properties, "convert_image_width")
+                       && !mlt_properties_get_int(properties, "convert_image_height")) {
+                // The source rendered into a CUDA surface for the encoder: leave it there.
             } else if (mlt_frame_has_convert_image(self) && requested_format != mlt_image_none) {
                 // A pending scaled conversion request (convert_image_width) is not carried to
                 // the consumer's clone, so keep that conversion here.
@@ -595,6 +609,8 @@ int mlt_frame_get_image(mlt_frame self,
             // Source levels keep returning yuv444p10, which their parent checks for above.
             if (defer_top && defer && *format == mlt_image_yuv444p10
                 && mlt_properties_get_int(properties, MOVIT_DEFERRED))
+                *format = requested_format;
+            if (defer_top && defer && is_cuda_image(properties, *format))
                 *format = requested_format;
         } else {
             error = generate_test_image(properties, buffer, format, width, height, writable);

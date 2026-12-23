@@ -236,6 +236,11 @@ if(MOD_GDK OR MOD_GTK)
   pkg_check_modules(fontconfig IMPORTED_TARGET fontconfig)
 endif()
 
+# MLT_MOVIT_CUDA_ENCODE in the movit and avformat modules
+if((MOD_AVFORMAT OR MOD_MOVIT) AND UNIX AND NOT APPLE)
+  pkg_check_modules(ffnvcodec IMPORTED_TARGET ffnvcodec)
+endif()
+
 if(MOD_AVFORMAT)
   set(OPTIONAL_FFMPEG_COMPONENTS)
   if(USE_AVDEVICE)

@@ -18,6 +18,7 @@
  */
 
 #include "common.h"
+#include "cuda_encode.h"
 
 // mlt Header files
 #include <framework/mlt_consumer.h>
@@ -1174,6 +1175,8 @@ static AVStream *add_video_stream(mlt_consumer consumer,
         }
 #endif
 
+        mlt_avformat_cuda_setup(properties, codec, c); // MLT_MOVIT_CUDA_ENCODE
+
         c->colorspace = av_colorspace;
 
         if (mlt_properties_get(properties, "aspect")) {
@@ -1487,6 +1490,7 @@ typedef struct encode_ctx_desc
 
     AVStream *attached_pic_st;
     AVPacket *attached_pic_pkt;
+    mlt_cuda_target cuda; // MLT_MOVIT_CUDA_ENCODE: the encoder takes CUDA frames
 } encode_ctx_t;
 
 static int encode_audio(encode_ctx_t *ctx)
@@ -2207,7 +2211,9 @@ static int encode_video(encode_ctx_t *enc_ctx,
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
     mlt_service service = MLT_CONSUMER_SERVICE(enc_ctx->consumer);
 
-    if (mlt_properties_get_int(frame_properties, "rendered")) {
+    // MLT_MOVIT_CUDA_ENCODE: a frame movit rendered into a CUDA surface needs none of the conversions.
+    if (mlt_properties_get_int(frame_properties, "rendered")
+        && !(enc_ctx->cuda && (avframe = mlt_avformat_cuda_frame(frame)))) {
         uint8_t *image;
         int width = mlt_properties_get_int(properties, "width");
         int height = mlt_properties_get_int(properties, "height");
@@ -2359,9 +2365,18 @@ static int encode_video(encode_ctx_t *enc_ctx,
                     ret = 0;
                 }
             }
+        } else if (enc_ctx->cuda) {
+            avframe = mlt_avformat_cuda_upload(enc_ctx->cuda, converted_avframe);
+            if (!avframe) { // without a frame the encoder would be flushed
+                mlt_log_fatal(service, "failed to upload a frame to CUDA\n");
+                mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+                return -1;
+            }
         } else {
             avframe = converted_avframe;
         }
+    } else if (avframe) {
+        mlt_events_fire(properties, "consumer-frame-show", mlt_event_data_from_frame(frame));
     }
 
 #ifdef AVFMT_RAWPICTURE
@@ -2850,7 +2865,12 @@ static void *consumer_thread(void *arg)
                                   || enc_ctx->vcodec_ctx->pix_fmt == AV_PIX_FMT_VULKAN
 #endif
             ;
-        pix_fmt = need_hwupload ? hwupload_pix_fmt(properties) : enc_ctx->vcodec_ctx->pix_fmt;
+        enc_ctx->cuda = mlt_properties_get_data(properties, MLT_CUDA_TARGET, NULL);
+        if (enc_ctx->cuda) // the muxer is told what it would be told without CUDA
+            enc_ctx->video_st->codecpar->format = AV_PIX_FMT_P010;
+        pix_fmt = need_hwupload   ? hwupload_pix_fmt(properties)
+                  : enc_ctx->cuda ? AV_PIX_FMT_P010
+                                  : enc_ctx->vcodec_ctx->pix_fmt;
         converted_avframe = alloc_picture(pix_fmt, width, height);
         if (!converted_avframe) {
             mlt_log_error(MLT_CONSUMER_SERVICE(consumer), "failed to allocate video AVFrame\n");
@@ -3138,6 +3158,8 @@ on_fatal_error:
 
     // If startup never completed, tell consumer_start() it failed
     startup_report(properties, 0);
+
+    mlt_avformat_cuda_close(mlt_properties_get_data(properties, MLT_CUDA_TARGET, NULL));
 
     if (frame)
         mlt_frame_close(frame);

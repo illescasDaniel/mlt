@@ -19,6 +19,7 @@
 
 #include "common.h"
 #include <framework/mlt.h>
+#include <framework/mlt_cuda_surface.h>
 #include <QApplication>
 #include <QtGlobal>
 
@@ -123,6 +124,21 @@ static bool deferredReadbackEnabled()
     return true;
 }
 
+// MLT_MOVIT_CUDA_ENCODE: tell movit where the encoder wants this frame on the GPU, if the only
+// nested consumer asks for that. A paused frame only tells the consumer to stop: not worth a surface.
+static void handCudaTargetToMovit(mlt_properties properties, mlt_frame frame)
+{
+    if (!mlt_cuda_encode_enabled())
+        return;
+    mlt_consumer nested = (mlt_consumer) mlt_properties_get_data(properties, "0.consumer", NULL);
+    mlt_filter filter = (mlt_filter) mlt_properties_get_data(properties, "glslManager", NULL);
+    void *target = NULL;
+    if (nested && !mlt_properties_get_data(properties, "1.consumer", NULL)
+        && mlt_properties_get_double(MLT_FRAME_PROPERTIES(frame), "_speed") != 0.0)
+        target = mlt_properties_get_data(MLT_CONSUMER_PROPERTIES(nested), MLT_CUDA_TARGET, NULL);
+    mlt_properties_set_data(MLT_FILTER_PROPERTIES(filter), MLT_CUDA_TARGET, target, 0, NULL, NULL);
+}
+
 static void onFrameRender(mlt_properties owner, mlt_consumer consumer, mlt_event_data event_data)
 {
     Q_UNUSED(owner)
@@ -130,6 +146,7 @@ static void onFrameRender(mlt_properties owner, mlt_consumer consumer, mlt_event
     if (!frame)
         return;
     mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
+    handCudaTargetToMovit(properties, frame);
     mlt_consumer nested = (mlt_consumer) mlt_properties_get_data(properties, "0.consumer", NULL);
     if (!nested || mlt_properties_get_data(properties, "1.consumer", NULL))
         return;
@@ -163,6 +180,9 @@ mlt_consumer consumer_qglsl_init(mlt_profile profile,
                                     0,
                                     (mlt_destructor) mlt_filter_close,
                                     NULL);
+            // The CUDA surfaces are few: do not wait for a full queue before the first frame goes out.
+            if (mlt_cuda_encode_enabled())
+                mlt_properties_set_int(properties, "prefill", 1);
             mlt_events_register(properties, "consumer-cleanup");
             mlt_events_listen(properties,
                               consumer,
