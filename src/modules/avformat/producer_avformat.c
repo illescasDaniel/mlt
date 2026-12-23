@@ -141,7 +141,7 @@ struct producer_avformat_s
     mlt_deque vpackets;
     pthread_mutex_t packets_mutex;
     pthread_mutex_t open_mutex;
-    pthread_mutex_t close_mutex;
+    struct producer_avformat_s *next_live; // guarded by live_mutex
     int is_mutex_init;
     pthread_t packets_thread;
     pthread_cond_t packets_cond;
@@ -223,7 +223,6 @@ static void init_mutexes(producer_avformat self)
     pthread_mutex_init(&self->video_mutex, &attr);
     pthread_mutex_init(&self->packets_mutex, &attr);
     pthread_mutex_init(&self->open_mutex, &attr);
-    pthread_mutex_init(&self->close_mutex, &attr);
     pthread_mutexattr_destroy(&attr);
     if (decode_ahead_mode()) {
         pthread_mutex_init(&self->ahead_mutex, NULL);
@@ -265,6 +264,22 @@ static int relative_stream_index(AVFormatContext *context, enum AVMediaType medi
     return -1;
 }
 
+/* Every state, with the producer it belongs to. A state outlives its producer while frames that wait
+ * for the encoder hold it, as when a playlist with autoclose closes a clip, and it can be out of the
+ * service cache by then. So the cache can't tell producer_close() which states to detach.
+ */
+static pthread_mutex_t live_mutex = PTHREAD_MUTEX_INITIALIZER;
+static producer_avformat live_states = NULL;
+
+static void live_add(producer_avformat self, mlt_producer parent)
+{
+    pthread_mutex_lock(&live_mutex);
+    self->parent = parent;
+    self->next_live = live_states;
+    live_states = self;
+    pthread_mutex_unlock(&live_mutex);
+}
+
 /** Constructor for libavformat.
 */
 
@@ -284,7 +299,7 @@ mlt_producer producer_avformat_init(mlt_profile profile, const char *service, ch
 
         // Initialise it
         if (mlt_producer_init(producer, self) == 0) {
-            self->parent = producer;
+            live_add(self, producer);
 
             // Get the properties
             mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
@@ -4007,6 +4022,8 @@ static int producer_get_image(mlt_frame frame,
                               int writable)
 {
     producer_avformat self = mlt_frame_pop_service(frame);
+    if (!self->parent)
+        return 1; // closed since
     if (self->is_ahead_init)
         return producer_get_image_ahead(self, frame, buffer, format, width, height, writable);
     return producer_get_image_impl(self, frame, buffer, format, width, height, writable, 0);
@@ -4637,6 +4654,8 @@ static int producer_get_audio(mlt_frame frame,
 {
     // Get the producer
     producer_avformat self = mlt_frame_pop_audio(frame);
+    if (!self->parent)
+        return 1; // closed since
 
     pthread_mutex_lock(&self->audio_mutex);
 
@@ -5189,10 +5208,10 @@ static int producer_get_frame(mlt_producer producer, mlt_frame_ptr frame, int in
         if (!created)
             break;
         avformat_conceal_init(&created->conceal);
-        created->parent = producer;
         // The mutexes must exist before the state is visible to anyone else: it can
         // be evicted and destroyed, or used by the code below, right away.
         init_mutexes(created);
+        live_add(created, producer);
         mlt_service_cache_put(service,
                               "producer_avformat",
                               created,
@@ -5322,10 +5341,15 @@ static void producer_avformat_close(producer_avformat self)
     // Decode ahead: the worker uses everything below, stop it first.
     decode_ahead_stop(self);
 
-    pthread_mutex_lock(&self->close_mutex);
+    pthread_mutex_lock(&live_mutex);
+    for (producer_avformat *p = &live_states; *p; p = &(*p)->next_live)
+        if (*p == self) {
+            *p = self->next_live;
+            break;
+        }
     if (self->parent && self->parent->close)
         mlt_events_disconnect(MLT_PRODUCER_PROPERTIES(self->parent), self);
-    pthread_mutex_unlock(&self->close_mutex);
+    pthread_mutex_unlock(&live_mutex);
 
     // Cleanup av contexts
     av_packet_unref(&self->pkt);
@@ -5379,7 +5403,6 @@ static void producer_avformat_close(producer_avformat self)
         pthread_mutex_destroy(&self->video_mutex);
         pthread_mutex_destroy(&self->packets_mutex);
         pthread_mutex_destroy(&self->open_mutex);
-        pthread_mutex_destroy(&self->close_mutex);
     }
     if (self->is_ahead_init) {
         pthread_mutex_destroy(&self->ahead_mutex);
@@ -5408,32 +5431,19 @@ static void producer_avformat_close(producer_avformat self)
 
 static void producer_close(mlt_producer parent)
 {
-    // Decode ahead: a running job uses the parent; finish it and allow no new ones.
-    if (decode_ahead_mode()) {
-        mlt_cache_item ahead_item = mlt_service_cache_get(MLT_PRODUCER_SERVICE(parent),
-                                                          "producer_avformat");
-        producer_avformat ahead_self = mlt_cache_item_data(ahead_item, NULL);
-        if (ahead_self)
-            decode_ahead_quiesce(ahead_self, 1);
-        mlt_cache_item_close(ahead_item);
-    }
+    // Detach every state that belongs to this producer. A running decode ahead job uses the parent:
+    // finish it and allow no new ones.
+    pthread_mutex_lock(&live_mutex);
+    for (producer_avformat self = live_states; self; self = self->next_live)
+        if (self->parent == parent) {
+            decode_ahead_quiesce(self, 1);
+            self->parent = NULL;
+        }
+    parent->close = NULL;
+    pthread_mutex_unlock(&live_mutex);
 
     // Remove this instance from the cache
     mlt_service_cache_purge(MLT_PRODUCER_SERVICE(parent));
-
-    // Detach the producer_avformat struct
-    mlt_cache_item cache_item = mlt_service_cache_get(MLT_PRODUCER_SERVICE(parent),
-                                                      "producer_avformat");
-    producer_avformat self = mlt_cache_item_data(cache_item, NULL);
-    if (self) {
-        pthread_mutex_lock(&self->close_mutex);
-        self->parent = NULL;
-        parent->close = NULL;
-        pthread_mutex_unlock(&self->close_mutex);
-    } else {
-        parent->close = NULL;
-    }
-    mlt_cache_item_close(cache_item);
 
     // Close the parent
     mlt_producer_close(parent);

@@ -3168,8 +3168,7 @@ on_fatal_error:
         mlt_frame_close(frame);
 
     // Write the trailer, if any
-    if (frames)
-        av_write_trailer(enc_ctx->oc);
+    int write_error = frames ? av_write_trailer(enc_ctx->oc) : 0;
 
     // Clean up input and output frames
     if (converted_avframe)
@@ -3199,8 +3198,18 @@ on_fatal_error:
 
     // Close the output file
     if (!(fmt->flags & AVFMT_NOFILE) && !mlt_properties_get_int(properties, "redirect")) {
-        if (enc_ctx->oc->pb)
-            avio_close(enc_ctx->oc->pb);
+        if (enc_ctx->oc->pb) {
+            // What was still in the buffer may not fit on the disk.
+            int close_error = avio_close(enc_ctx->oc->pb);
+            if (write_error >= 0)
+                write_error = close_error;
+        }
+    }
+    if (write_error < 0) {
+        mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                      "error finishing the file: %s\n",
+                      av_err2str(write_error));
+        mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
     }
 
     // Free the stream
