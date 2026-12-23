@@ -21,6 +21,7 @@
 #include <framework/mlt_cache.h>
 #include <framework/mlt_events.h>
 #include <framework/mlt_producer.h>
+#include <framework/mlt_still_private.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -199,6 +200,20 @@ static void load_filenames(producer_qimage self, mlt_properties properties)
     refresh_length(properties, self);
 }
 
+// A destructor of our own tells the copy of a still apart from a buffer that replaced it.
+static void still_copy_release(void *data)
+{
+    mlt_pool_release(data);
+}
+
+// MLT_STILL_UPLOAD_ONCE: say which content the image that was just put on the frame has.
+static void set_still_tag(producer_qimage self, mlt_frame frame, mlt_destructor release)
+{
+    mlt_properties properties = MLT_FRAME_PROPERTIES(frame);
+    mlt_properties_set_int64(properties, MLT_STILL_TAG, self->image_generation);
+    mlt_properties_set_data(properties, MLT_STILL_RELEASE, (void *) release, 0, NULL, NULL);
+}
+
 static int producer_get_image(mlt_frame frame,
                               uint8_t **buffer,
                               mlt_image_format *format,
@@ -254,7 +269,11 @@ static int producer_get_image(mlt_frame frame,
             uint8_t *image_copy = mlt_pool_alloc(image_size);
             memcpy(image_copy, self->current_image, image_size);
             // Now update properties so we free the copy after
-            mlt_frame_set_image(frame, image_copy, image_size, mlt_pool_release);
+            mlt_destructor release = mlt_still_upload_once() ? still_copy_release
+                                                             : mlt_pool_release;
+            mlt_frame_set_image(frame, image_copy, image_size, release);
+            if (mlt_still_upload_once())
+                set_still_tag(self, frame, release);
             // We're going to pass the copy on
             *buffer = image_copy;
             mlt_log_debug(MLT_PRODUCER_SERVICE(&self->parent),

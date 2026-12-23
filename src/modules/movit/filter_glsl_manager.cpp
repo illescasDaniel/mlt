@@ -224,6 +224,7 @@ glsl_pbo GlslManager::get_pbo(int size)
 
 void GlslManager::cleanupContext()
 {
+    MltInput::release_still_textures();
     lock();
     while (texture_list.peek_back()) {
         glsl_texture texture = (glsl_texture) texture_list.peek_back();

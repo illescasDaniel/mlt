@@ -47,6 +47,7 @@ struct producer_qimage_s
     mlt_image_format format;
     int full_range;
     int colorspace;
+    int64_t image_generation; // identifies the content of the cached image, 0 = unknown
 };
 
 typedef struct producer_qimage_s *producer_qimage;

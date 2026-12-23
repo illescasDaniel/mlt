@@ -23,6 +23,7 @@
 #include "mlt_filter.h"
 #include "mlt_frame.h"
 #include "mlt_producer.h"
+#include "mlt_still_private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -311,6 +312,15 @@ mlt_frame mlt_filter_process(mlt_filter self, mlt_frame frame)
                                 (mlt_destructor) mlt_filter_close,
                                 NULL);
 
+        if (mlt_still_upload_once()
+            && !mlt_still_keeps_pixels(mlt_properties_get(properties, "mlt_service"))) {
+            // A get_image that was pushed may write into the image in place.
+            int depth = mlt_deque_count(frame->stack_image);
+            mlt_frame result = self->process(self, frame);
+            if (result && mlt_deque_count(result->stack_image) != depth)
+                mlt_properties_set_int(MLT_FRAME_PROPERTIES(result), MLT_STILL_DIRTY, 1);
+            return result;
+        }
         return self->process(self, frame);
     }
 }

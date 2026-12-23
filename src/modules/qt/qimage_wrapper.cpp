@@ -24,6 +24,7 @@
 #include <kcomponentdata.h>
 #endif
 
+#include <atomic>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
@@ -329,6 +330,10 @@ void refresh_image(producer_qimage self,
 
         self->image_idx = image_idx;
         if (enable_caching) {
+            // Unique across producers, for MLT_STILL_UPLOAD_ONCE
+            static std::atomic<int64_t> generation{0};
+            self->image_generation = ++generation;
+
             // Update the cache
             mlt_cache_item_close(self->image_cache);
             mlt_service_cache_put(MLT_PRODUCER_SERVICE(producer),

@@ -26,6 +26,7 @@
 #include "mlt_log.h"
 #include "mlt_producer.h"
 #include "mlt_profile.h"
+#include "mlt_still_private.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -611,6 +612,10 @@ int mlt_frame_get_image(mlt_frame self,
     } else {
         error = generate_test_image(properties, buffer, format, width, height, writable);
     }
+
+    // The caller of a writable image may change it in place from here on.
+    if (writable && mlt_still_upload_once())
+        mlt_properties_set_int(properties, MLT_STILL_DIRTY, 1);
 
     return error;
 }
