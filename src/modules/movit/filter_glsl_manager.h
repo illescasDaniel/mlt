@@ -98,6 +98,8 @@ public:
     glsl_texture get_texture(int width, int height, GLint internal_format);
     static void release_texture(glsl_texture);
     static void delete_sync(GLsync sync);
+    static void delete_chain(GlslChain *chain);
+    void delete_closed_chains();
     glsl_pbo get_pbo(int size);
     void cleanupContext();
 
@@ -145,6 +147,7 @@ private:
     movit::ResourcePool *resource_pool;
     Mlt::Deque texture_list;
     Mlt::Deque syncs_to_delete;
+    Mlt::Deque chains_to_delete;
     glsl_pbo pbo;
     Mlt::Event *initEvent;
     Mlt::Event *closeEvent;

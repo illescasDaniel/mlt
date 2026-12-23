@@ -93,6 +93,7 @@ GlslManager::~GlslManager()
         GLsync sync = (GLsync) syncs_to_delete.pop_front();
         glDeleteSync(sync);
     }
+    delete_closed_chains();
     delete resource_pool;
 }
 
@@ -261,6 +262,7 @@ void GlslManager::onInit(mlt_properties owner, GlslManager *filter, mlt_event_da
 
 void GlslManager::onClose(mlt_properties owner, GlslManager *filter, mlt_event_data)
 {
+    filter->delete_closed_chains();
     filter->cleanupContext();
 }
 
@@ -281,6 +283,20 @@ mlt_filter filter_glsl_manager_init(mlt_profile profile,
 
 } // extern "C"
 
+void GlslManager::delete_chain(GlslChain *chain)
+{
+    // A chain belongs to a service, and the last reference to that may be the one of
+    // a frame that another thread closes, such as an encoding consumer's after a
+    // playlist with autoclose has closed the clip. As with delete_sync(), there may be
+    // no OpenGL context here, so store it for delete_closed_chains().
+    GlslManager *g = GlslManager::get_instance();
+    if (!g)
+        return; // The context is gone, and its objects with it.
+    g->lock();
+    g->chains_to_delete.push_back(chain);
+    g->unlock();
+}
+
 static void deleteChain(GlslChain *chain)
 {
     // The Input* is owned by the EffectChain, but the MltInput* is not.
@@ -292,6 +308,19 @@ static void deleteChain(GlslChain *chain)
     }
     delete chain->effect_chain;
     delete chain;
+}
+
+// Only call this on the thread with the OpenGL context.
+void GlslManager::delete_closed_chains()
+{
+    for (;;) {
+        lock();
+        GlslChain *chain = (GlslChain *) chains_to_delete.pop_front();
+        unlock();
+        if (!chain)
+            break;
+        deleteChain(chain);
+    }
 }
 
 void *GlslManager::get_frame_specific_data(mlt_service service,
@@ -330,7 +359,7 @@ void GlslManager::set_chain(mlt_service service, GlslChain *chain)
                             "_movit chain",
                             chain,
                             0,
-                            (mlt_destructor) deleteChain,
+                            (mlt_destructor) GlslManager::delete_chain,
                             NULL);
 }
 

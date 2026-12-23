@@ -49,9 +49,11 @@ static void yuv422_to_yuv422p(uint8_t *yuv422, uint8_t *yuv422p, int width, int 
     }
 }
 
-static void delete_chain(EffectChain *chain)
+static void delete_chain(EffectChain *effect_chain)
 {
-    delete chain;
+    GlslChain *chain = new GlslChain;
+    chain->effect_chain = effect_chain;
+    GlslManager::delete_chain(chain);
 }
 
 // Get the gamma from the frame "color_trc" property as set by producer or this filter.
@@ -555,6 +557,8 @@ static int movit_render(EffectChain *chain,
 
     GlslManager *glsl = GlslManager::get_instance();
     int error = 0;
+
+    glsl->delete_closed_chains();
 
     switch (output_format) {
     case mlt_image_opengl_texture:
