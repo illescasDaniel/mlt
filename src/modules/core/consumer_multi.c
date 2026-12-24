@@ -243,7 +243,7 @@ static mlt_consumer generate_consumer(mlt_consumer consumer, mlt_properties prop
 static void foreach_consumer_init(mlt_consumer consumer)
 {
     const char *resource = mlt_properties_get(MLT_CONSUMER_PROPERTIES(consumer), "resource");
-    mlt_properties properties = mlt_properties_parse_yaml(resource);
+    mlt_properties properties = resource ? mlt_properties_parse_yaml(resource) : NULL;
     char key[20];
     int index = 0;
 
