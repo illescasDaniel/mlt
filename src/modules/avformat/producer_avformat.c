@@ -4498,12 +4498,27 @@ static int decode_audio(producer_avformat self,
     int discarded = 1;
     int sizeof_sample = sample_bytes(codec_context);
 
+    // The first decoded sample is not always the packet's first one: after a seek FFmpeg drops the
+    // pre-skip of Opus again. Decode with timestamps in samples, which then say how many are missing.
+    int64_t missing = 0;
+    int64_t packet_pts = AV_NOPTS_VALUE;
+    AVPacket *timed_pkt = NULL;
+    if (pkt->pts != AV_NOPTS_VALUE && codec_context->sample_rate > 0)
+        timed_pkt = av_packet_clone(pkt);
+    if (timed_pkt) {
+        AVRational sample_time = {1, codec_context->sample_rate};
+        av_packet_rescale_ts(timed_pkt, context->streams[index]->time_base, sample_time);
+        codec_context->pkt_timebase = sample_time;
+        packet_pts = timed_pkt->pts;
+    }
+
     // Decode the audio
     if (!self->audio_frame)
         self->audio_frame = av_frame_alloc();
     else
         av_frame_unref(self->audio_frame);
-    int error = avcodec_send_packet(codec_context, pkt);
+    int error = avcodec_send_packet(codec_context, timed_pkt ? timed_pkt : pkt);
+    av_packet_free(&timed_pkt);
     mlt_log_debug(MLT_PRODUCER_SERVICE(self->parent),
                   "decoded audio packet with size %d => %d\n",
                   pkt->size,
@@ -4561,6 +4576,9 @@ static int decode_audio(producer_avformat self,
                     memcpy(dest, self->audio_frame->data[0], data_size);
                 }
                 }
+                if (discarded && packet_pts != AV_NOPTS_VALUE
+                    && self->audio_frame->pts != AV_NOPTS_VALUE)
+                    missing = self->audio_frame->pts - packet_pts;
                 audio_used += convert_samples;
                 discarded = 0;
             }
@@ -4582,7 +4600,7 @@ static int decode_audio(producer_avformat self,
     if (!discarded && pkt->pts >= 0 && (self->seekable || self->video_format) && *ignore == 0
         && audio_used > samples / 2) {
         double timebase = av_q2d(context->streams[index]->time_base);
-        int64_t pts_offset = lrint((double) audio_used_at_start / timebase
+        int64_t pts_offset = lrint((double) (audio_used_at_start - missing) / timebase
                                    / (double) codec_context->sample_rate);
         int64_t pts = pkt->pts - pts_offset;
         if (self->first_pts != AV_NOPTS_VALUE && self->video_index != -1)
