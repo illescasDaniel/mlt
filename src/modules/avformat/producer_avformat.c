@@ -4607,6 +4607,11 @@ static int decode_audio(producer_avformat self,
             pts -= av_rescale_q(self->first_pts,
                                 context->streams[self->video_index]->time_base,
                                 context->streams[index]->time_base);
+        else if (self->video_index == -1 && context->start_time != AV_NOPTS_VALUE)
+            // Not first_pts: the first packet of MP3 and Opus begins with samples that are dropped
+            pts -= av_rescale_q(context->start_time,
+                                AV_TIME_BASE_Q,
+                                context->streams[index]->time_base);
         else if (self->first_pts != AV_NOPTS_VALUE)
             pts -= self->first_pts;
         else if (context->start_time != AV_NOPTS_VALUE && self->video_index != -1)
