@@ -93,7 +93,10 @@ static bool is_hlg_output(mlt_properties properties)
 static GammaCurve getInputGamma(mlt_properties properties, GammaCurve gamma)
 {
 #if MOVIT_VERSION >= 1037
-    if (gamma == GAMMA_LINEAR)
+    // There are no values to keep in linear light.
+    if (gamma == GAMMA_LINEAR
+        || mlt_image_color_trc_id(mlt_properties_get(properties, "consumer.color_trc"))
+               == mlt_color_trc_linear)
         return gamma;
     if (is_hlg_output(properties))
         return GAMMA_HLG;
@@ -190,18 +193,27 @@ static Colorspace get_rgb_primaries(mlt_properties properties)
                : COLORSPACE_sRGB;
 }
 
-// A BT.2020 video is written with its own matrix and primaries, not with those of the frame at the bottom, which can be a
-// plain colour, an image or an SDR clip. The frame says so to what comes after movit. (A texture is for a screen.)
+// Whether a video is written with the matrix and the primaries of BT.2020 is up to its profile, not to the frame at the
+// bottom, which can be a plain colour, an image or a clip of the other kind. The frame says so to what comes after movit. (A
+// texture is for a screen.)
 static void set_output_colors(mlt_properties properties,
                               mlt_profile profile,
                               mlt_image_format format)
 {
-    if (!profile || profile->colorspace != mlt_colorspace_bt2020_ncl
-        || format == mlt_image_opengl_texture)
+    if (!profile || format == mlt_image_opengl_texture)
         return;
-    mlt_properties_set_int(properties, "color_primaries", mlt_color_pri_bt2020);
-    if (format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10)
-        mlt_properties_set_int(properties, "colorspace", mlt_colorspace_bt2020_ncl);
+    const mlt_color_primaries primaries = GlslManager::get_output_primaries(profile, properties);
+    if (primaries != mlt_image_color_pri_id(mlt_properties_get(properties, "color_primaries")))
+        mlt_properties_set_int(properties, "color_primaries", primaries);
+    if (format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10) {
+        const bool wide = mlt_image_colorspace_id(mlt_properties_get(properties, "colorspace"))
+                          == mlt_colorspace_bt2020_ncl;
+        if (wide != (profile->colorspace == mlt_colorspace_bt2020_ncl))
+            mlt_properties_set_int(properties,
+                                   "colorspace",
+                                   profile->colorspace > 0 ? profile->colorspace
+                                                           : mlt_colorspace_bt709);
+    }
 }
 
 static MltInput *chain_input(GlslChain *chain, mlt_producer producer)

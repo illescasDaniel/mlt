@@ -24,6 +24,7 @@
 #include <fstream>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,13 +61,14 @@ std::shared_ptr<Lut> read_cube(const char *path, std::string &why)
     }
     auto lut = std::make_shared<Lut>();
     size_t wanted = 0;
-    std::string line;
-    for (int number = 1; std::getline(file, line); ++number) {
-        // A table never has long lines: stop before a binary file fills the memory.
-        if (line.size() > 1024) {
+    char buffer[1025];
+    for (int number = 1; file.getline(buffer, sizeof buffer) || file.gcount(); ++number) {
+        // A table never has long lines, and a binary file must not fill the memory.
+        if (!file) {
             why = "line " + std::to_string(number) + " is too long";
             return nullptr;
         }
+        std::string line = buffer;
         if (number == 1 && line.compare(0, 3, "\xEF\xBB\xBF") == 0)
             line.erase(0, 3); // some editors save it like that
         std::istringstream words(line);
@@ -125,7 +127,7 @@ std::shared_ptr<Lut> read_cube(const char *path, std::string &why)
         return nullptr;
     }
     for (int i = 0; i < 3; ++i) {
-        if (!(lut->domain_max[i] > lut->domain_min[i])) {
+        if (!(lut->domain_max[i] - lut->domain_min[i] > 1e-6f)) {
             why = "DOMAIN_MAX is not above DOMAIN_MIN";
             return nullptr;
         }
@@ -295,6 +297,8 @@ private:
 
 struct private_data
 {
+    // The lock of a frame is that of its producer, and a filter on a track has frames of several.
+    std::mutex mutex;
     std::string path;
     std::shared_ptr<Lut> lut;
 };
@@ -327,14 +331,18 @@ static int get_image(mlt_frame frame,
     private_data *self = (private_data *) filter->child;
     const char *resource = mlt_properties_get(properties, "resource");
     const std::string path = resource ? resource : "";
-    if (path != self->path) {
-        std::string why = "no file is given";
-        self->path = path;
-        self->lut = path.empty() ? nullptr : read_cube(path.c_str(), why);
-        if (!self->lut)
-            mlt_log_error(MLT_FILTER_SERVICE(filter), "%s: %s\n", path.c_str(), why.c_str());
+    std::shared_ptr<Lut> lut;
+    {
+        std::lock_guard<std::mutex> lock(self->mutex);
+        if (path != self->path) {
+            std::string why = "no file is given";
+            self->path = path;
+            self->lut = path.empty() ? nullptr : read_cube(path.c_str(), why);
+            if (!self->lut)
+                mlt_log_error(MLT_FILTER_SERVICE(filter), "%s: %s\n", path.c_str(), why.c_str());
+        }
+        lut = self->lut;
     }
-    std::shared_ptr<Lut> lut = self->lut;
     mlt_position position = mlt_filter_get_position(filter, frame);
     mlt_position length = mlt_filter_get_length2(filter, frame);
     mlt_properties_set_double(properties,
@@ -344,17 +352,15 @@ static int get_image(mlt_frame frame,
                                                              position,
                                                              length));
 
-    // The signal is the one of the video that is made: what movit.convert writes for this frame (see there).
+    // The signal is the one of the video that is made: what movit.convert writes for this frame. Only if
+    // a clip with BT.601 lies over one with Rec. 709, or the other way round, it writes with the primaries of the lower one.
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
     mlt_profile profile = mlt_service_profile(MLT_FILTER_SERVICE(filter));
-    const bool wide = profile && profile->colorspace == mlt_colorspace_bt2020_ncl;
     const bool hlg = mlt_image_color_trc_id(
                          mlt_properties_get(frame_properties, "consumer.color_trc"))
                      == mlt_color_trc_arib_std_b67;
     Colorspace primaries = COLORSPACE_REC_709;
-    switch (wide
-                ? mlt_color_pri_bt2020
-                : mlt_image_color_pri_id(mlt_properties_get(frame_properties, "color_primaries"))) {
+    switch (GlslManager::get_output_primaries(profile, frame_properties)) {
     case mlt_color_pri_bt470bg:
         primaries = COLORSPACE_REC_601_625;
         break;

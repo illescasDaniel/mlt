@@ -81,9 +81,16 @@ static int rbpitch_get_audio(mlt_frame frame,
     }
     // The source can have more channels than were requested, and the arrays below have room for MAX_CHANNELS.
     if (*format != mlt_audio_float || *channels < 1 || *channels > (int) MAX_CHANNELS) {
-        mlt_log_error(MLT_FILTER_SERVICE(filter),
-                      "%d channels: the pitch is not corrected\n",
-                      *channels);
+        // Once, not for every frame.
+        if (!mlt_properties_get_int(MLT_FILTER_PROPERTIES(filter), "_warned")) {
+            mlt_properties_set_int(MLT_FILTER_PROPERTIES(filter), "_warned", 1);
+            mlt_log_error(
+                MLT_FILTER_SERVICE(filter),
+                "the pitch is not corrected: %d channels of %s, and it takes 1 to %d of float\n",
+                *channels,
+                mlt_audio_format_name(*format),
+                (int) MAX_CHANNELS);
+        }
         return error;
     }
 

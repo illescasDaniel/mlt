@@ -791,6 +791,21 @@ int GlslManager::render_frame_ycbcr(
     return 0;
 }
 
+mlt_color_primaries GlslManager::get_output_primaries(mlt_profile profile, mlt_properties properties)
+{
+    mlt_color_primaries own = mlt_image_color_pri_id(
+        mlt_properties_get(properties, "color_primaries"));
+    if (!profile)
+        return own;
+    mlt_color_primaries wanted = mlt_image_default_primaries((mlt_colorspace) profile->colorspace,
+                                                             profile->height);
+    if (wanted == mlt_color_pri_none)
+        wanted = mlt_color_pri_bt709;
+    // BT.2020 is far from the others: a video is never written with it because a clip has it, or without it because a clip
+    // has not. The small difference between BT.601 and Rec. 709 is left to the frame.
+    return own == mlt_color_pri_bt2020 || wanted == mlt_color_pri_bt2020 ? wanted : own;
+}
+
 void GlslManager::lock_service(mlt_frame frame)
 {
     Mlt::Producer producer(mlt_producer_cut_parent(mlt_frame_get_original_producer(frame)));
