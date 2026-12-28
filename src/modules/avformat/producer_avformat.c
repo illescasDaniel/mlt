@@ -2772,6 +2772,9 @@ static void convert_image(producer_avformat self,
     mlt_color_primaries primaries = mlt_image_default_primaries(colorspace, height);
     if (primaries == mlt_color_pri_none)
         primaries = mlt_color_pri_bt709;
+    // Only the matrix is taken off for RGB: the values still have the primaries of the file.
+    if (colorspace == mlt_colorspace_rgb && self->color_primaries == mlt_color_pri_bt2020)
+        primaries = mlt_color_pri_bt2020;
     mlt_properties_set_int(frame_properties, "color_primaries", primaries);
     mlt_properties_set_int(frame_properties, "colorspace", colorspace);
     mlt_properties_set_int(frame_properties, "full_range", dst_full_range);
