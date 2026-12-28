@@ -1,6 +1,6 @@
 /*
  * filter_swresample.c -- convert from one format/ configuration to another
- * Copyright (C) 2018-2024 Meltytech, LLC
+ * Copyright (C) 2018-2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -44,9 +44,26 @@ static int filter_get_audio(mlt_frame frame,
     mlt_audio_set_values(&in, *buffer, *frequency, *format, *samples, *channels);
     mlt_audio_set_values(&out, NULL, *frequency, *format, *samples, *channels);
 
+    // The conversion of the format in mlt_frame_get_audio() keeps the samples of this frame only, and
+    // to resample its end takes some of the next one. So get the format of the source.
+    int source_frequency = mlt_properties_get_int(frame_properties, "audio_frequency");
+    if (source_frequency > 0 && source_frequency != out.frequency && out.format != mlt_audio_none)
+        in.format = mlt_audio_none;
+
     // Get the producer's audio
     int error
         = mlt_frame_get_audio(frame, &in.data, &in.format, &in.frequency, &in.channels, &in.samples);
+
+    // The avformat producer puts samples of the next frame behind those of this one.
+    int size = 0;
+    int ahead = mlt_properties_get_int(frame_properties, "avformat.audio_ahead");
+    if (in.frequency == out.frequency
+        || in.data != mlt_properties_get_data(frame_properties, "audio", &size)
+        || size != mlt_audio_format_size(in.format, in.samples + ahead, in.channels))
+        ahead = 0;
+    if (!ahead && !error && in.data && frame->convert_audio && out.format != mlt_audio_none)
+        frame->convert_audio(frame, &in.data, &in.format, out.format);
+
     if (error || in.format == mlt_audio_none || out.format == mlt_audio_none || in.frequency <= 0
         || out.frequency <= 0 || in.channels <= 0 || out.channels <= 0) {
         // Error situation. Do not attempt to convert.
@@ -84,13 +101,18 @@ static int filter_get_audio(mlt_frame frame,
         return error;
     }
 
+    mlt_position position = mlt_frame_original_position(frame);
+
+    int wanted_samples = requested_samples;
+
     mlt_service_lock(MLT_FILTER_SERVICE(filter));
 
     // Detect configuration change
     if (!pdata->ctx || pdata->in_format != in.format || pdata->out_format != out.format
         || pdata->in_frequency != in.frequency || pdata->out_frequency != out.frequency
         || pdata->in_channels != in.channels || pdata->out_channels != out.channels
-        || pdata->in_layout != in.layout || pdata->out_layout != out.layout) {
+        || pdata->in_layout != in.layout || pdata->out_layout != out.layout
+        || (ahead != pdata->ahead || (ahead && position != pdata->expected))) {
         // Save the configuration
         pdata->in_format = in.format;
         pdata->out_format = out.format;
@@ -100,6 +122,11 @@ static int filter_get_audio(mlt_frame frame,
         pdata->out_channels = out.channels;
         pdata->in_layout = in.layout;
         pdata->out_layout = out.layout;
+        pdata->ahead = 0;
+        if (in.frequency != out.frequency && !ahead) {
+            // The first samples are short anyway. Keep a reserve for the rounding in later frames.
+            wanted_samples = FFMAX(requested_samples - 2, 0);
+        }
         // Reconfigure the context
         error = mlt_configure_swr_context(MLT_FILTER_SERVICE(filter), pdata);
     }
@@ -111,9 +138,16 @@ static int filter_get_audio(mlt_frame frame,
         mlt_audio_get_planes(&in, pdata->in_buffers);
         mlt_audio_get_planes(&out, pdata->out_buffers);
 
+        if (ahead) {
+            pdata->in_buffers[0] += mlt_audio_format_size(in.format, pdata->ahead, in.channels);
+            in.samples += ahead - pdata->ahead;
+        }
+        pdata->ahead = ahead;
+        pdata->expected = position + 1;
+
         int received_samples = swr_convert(pdata->ctx,
                                            pdata->out_buffers,
-                                           out.samples,
+                                           wanted_samples,
                                            (const uint8_t **) pdata->in_buffers,
                                            in.samples);
         if (received_samples >= 0) {
@@ -121,13 +155,16 @@ static int filter_get_audio(mlt_frame frame,
                 mlt_log_info(MLT_FILTER_SERVICE(filter), "Precharge required - return silence\n");
                 mlt_audio_silence(&out, out.samples, 0);
             } else if (received_samples < requested_samples) {
-                // Duplicate samples to return the exact number requested.
-                mlt_audio_copy(&out, &out, received_samples, 0, requested_samples - received_samples);
+                // Put silence in front to return the exact number requested.
+                int missing_samples = requested_samples - received_samples;
+                mlt_audio_copy(&out, &out, received_samples, 0, missing_samples);
+                mlt_audio_silence(&out, missing_samples, 0);
             } else if (received_samples > requested_samples) {
                 // Discard samples to return the exact number requested.
                 mlt_audio_shrink(&out, requested_samples);
             }
             mlt_frame_set_audio(frame, out.data, out.format, 0, out.release_data);
+            mlt_properties_clear(frame_properties, "avformat.audio_ahead");
             mlt_audio_get_values(&out, buffer, frequency, format, samples, channels);
             mlt_properties_set(frame_properties,
                                "channel_layout",
