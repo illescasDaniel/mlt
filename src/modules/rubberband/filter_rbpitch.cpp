@@ -1,6 +1,6 @@
 /*
  * filter_rbpitch.c -- adjust audio pitch
- * Copyright (C) 2020-2024 Meltytech, LLC
+ * Copyright (C) 2020-2026 Meltytech, LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -79,6 +79,13 @@ static int rbpitch_get_audio(mlt_frame frame,
     if (*format != mlt_audio_float && frame->convert_audio != NULL) {
         frame->convert_audio(frame, buffer, format, mlt_audio_float);
     }
+    // The source can have more channels than were requested, and the arrays below have room for MAX_CHANNELS.
+    if (*format != mlt_audio_float || *channels < 1 || *channels > (int) MAX_CHANNELS) {
+        mlt_log_error(MLT_FILTER_SERVICE(filter),
+                      "%d channels: the pitch is not corrected\n",
+                      *channels);
+        return error;
+    }
 
     // Sanity check parameters
     // rubberband library crashes have been seen with a very large scale factor
@@ -112,7 +119,8 @@ static int rbpitch_get_audio(mlt_frame frame,
         delete s;
         // Create a rubberband instance
         RubberBandStretcher::Options options = RubberBandStretcher::OptionProcessRealTime;
-#if RUBBERBAND_API_MAJOR_VERSION >= 2 && RUBBERBAND_API_MINOR_VERSION >= 7
+#if RUBBERBAND_API_MAJOR_VERSION > 2 \
+    || (RUBBERBAND_API_MAJOR_VERSION == 2 && RUBBERBAND_API_MINOR_VERSION >= 7)
         // Use the higher quality engine if available.
         options |= RubberBandStretcher::OptionEngineFiner;
 #endif
@@ -126,7 +134,8 @@ static int rbpitch_get_audio(mlt_frame frame,
     s->setPitchScale(pitchscale);
     if (pitchscale >= 0.5 && pitchscale <= 2.0) {
         // Pitch adjustment < 200%
-#if RUBBERBAND_API_MAJOR_VERSION <= 2 && RUBBERBAND_API_MINOR_VERSION < 7
+#if RUBBERBAND_API_MAJOR_VERSION < 2 \
+    || (RUBBERBAND_API_MAJOR_VERSION == 2 && RUBBERBAND_API_MINOR_VERSION < 7)
         s->setPitchOption(RubberBandStretcher::OptionPitchHighQuality);
 #endif
         s->setTransientsOption(RubberBandStretcher::OptionTransientsCrisp);
@@ -134,7 +143,8 @@ static int rbpitch_get_audio(mlt_frame frame,
         // Pitch adjustment > 200%
         // "HighConsistency" and "Smooth" options help to avoid large memory
         // consumption and crashes that can occur for large pitch adjustments.
-#if RUBBERBAND_API_MAJOR_VERSION <= 2 && RUBBERBAND_API_MINOR_VERSION < 7
+#if RUBBERBAND_API_MAJOR_VERSION < 2 \
+    || (RUBBERBAND_API_MAJOR_VERSION == 2 && RUBBERBAND_API_MINOR_VERSION < 7)
         s->setPitchOption(RubberBandStretcher::OptionPitchHighConsistency);
 #endif
         s->setTransientsOption(RubberBandStretcher::OptionTransientsSmooth);
