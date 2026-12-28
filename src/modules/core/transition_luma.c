@@ -997,6 +997,15 @@ static int transition_get_image(mlt_frame a_frame,
                     mlt_producer_close(producer);
                     producer = NULL;
                 }
+            } else {
+                // Every frame tries again, once is enough to tell
+                const char *failed = mlt_properties_get(properties, "_failed_resource");
+                if (!failed || strcmp(failed, resource)) {
+                    mlt_log_error(MLT_TRANSITION_SERVICE(transition),
+                                  "failed to load \"%s\"\n",
+                                  resource);
+                    mlt_properties_set(properties, "_failed_resource", resource);
+                }
             }
         }
     }

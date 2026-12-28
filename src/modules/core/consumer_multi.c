@@ -236,6 +236,12 @@ static mlt_consumer generate_consumer(mlt_consumer consumer, mlt_properties prop
         }
     } else {
         mlt_profile_close(profile);
+        mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                      "failed to load the consumer \"%s\"\n",
+                      mlt_properties_get(props, "mlt_service"));
+        mlt_events_fire(MLT_CONSUMER_PROPERTIES(consumer),
+                        "consumer-fatal-error",
+                        mlt_event_data_none());
     }
     return nested;
 }
@@ -336,7 +342,9 @@ static void foreach_consumer_start(mlt_consumer consumer)
                                         mlt_properties_get_position(properties, "in"));
             mlt_properties_set_data(nested_props, "_multi_audio", NULL, 0, NULL, NULL);
             mlt_properties_set_int(nested_props, "_multi_samples", 0);
-            mlt_consumer_start(nested);
+            // Nothing would take the frames of one that did not start
+            if (mlt_consumer_start(nested))
+                mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
         }
     } while (nested);
 }
