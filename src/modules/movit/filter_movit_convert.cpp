@@ -80,6 +80,29 @@ static GammaCurve getFrameGamma(mlt_color_trc color_trc)
     }
 }
 
+// Is the video that is made HLG?
+static bool is_hlg_output(mlt_properties properties)
+{
+    return mlt_image_color_trc_id(mlt_properties_get(properties, "consumer.color_trc"))
+           == mlt_color_trc_arib_std_b67;
+}
+
+// The curve that takes a picture to linear light. A picture that has not the kind of curve of the video (SDR in HLG, or HLG
+// in SDR) is read with the curve of the video: it keeps its values, as there is no tone mapping here. Read with its own,
+// the greys of an SDR picture would be far too bright in an HLG video.
+static GammaCurve getInputGamma(mlt_properties properties, GammaCurve gamma)
+{
+#if MOVIT_VERSION >= 1037
+    if (gamma == GAMMA_LINEAR)
+        return gamma;
+    if (is_hlg_output(properties))
+        return GAMMA_HLG;
+    if (gamma == GAMMA_HLG)
+        return GAMMA_REC_709;
+#endif
+    return gamma;
+}
+
 // Get the gamma from the consumer's "mlt_color_trc" or "color_trc" property.
 // Also, update the frame's color_trc property with the selection.
 static GammaCurve getOutputGamma(mlt_properties properties)
@@ -118,6 +141,7 @@ static void get_format_from_properties(mlt_properties properties,
         break;
     case mlt_colorspace_bt2020_ncl:
         ycbcr_format->luma_coefficients = YCBCR_REC_2020;
+        break;
     case mlt_colorspace_bt709:
     default:
         ycbcr_format->luma_coefficients = YCBCR_REC_709;
@@ -155,6 +179,29 @@ static void get_format_from_properties(mlt_properties properties,
     // TODO: make new frame properties set by producers
     ycbcr_format->cb_x_position = ycbcr_format->cr_x_position = 0.0f;
     ycbcr_format->cb_y_position = ycbcr_format->cr_y_position = 0.5f;
+}
+
+// Like Y'CbCr, a picture as RGB can have the primaries of BT.2020. All others are taken as Rec. 709.
+static Colorspace get_rgb_primaries(mlt_properties properties)
+{
+    return mlt_image_color_pri_id(mlt_properties_get(properties, "color_primaries"))
+                   == mlt_color_pri_bt2020
+               ? COLORSPACE_REC_2020
+               : COLORSPACE_sRGB;
+}
+
+// A BT.2020 video is written with its own matrix and primaries, not with those of the frame at the bottom, which can be a
+// plain colour, an image or an SDR clip. The frame says so to what comes after movit. (A texture is for a screen.)
+static void set_output_colors(mlt_properties properties,
+                              mlt_profile profile,
+                              mlt_image_format format)
+{
+    if (!profile || profile->colorspace != mlt_colorspace_bt2020_ncl
+        || format == mlt_image_opengl_texture)
+        return;
+    mlt_properties_set_int(properties, "color_primaries", mlt_color_pri_bt2020);
+    if (format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10)
+        mlt_properties_set_int(properties, "colorspace", mlt_colorspace_bt2020_ncl);
 }
 
 static MltInput *chain_input(GlslChain *chain, mlt_producer producer)
@@ -338,6 +385,7 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
         chain->effect_chain->add_effect(new Mlt::VerticalFlip);
 
         ImageFormat output_format;
+        set_output_colors(properties, profile, format);
         if (format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10) {
             YCbCrFormat ycbcr_format = {};
             get_format_from_properties(properties, &output_format, &ycbcr_format);
@@ -358,12 +406,14 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
                                                   GL_UNSIGNED_SHORT);
             chain->effect_chain->set_dither_bits(16);
         } else if (format == mlt_image_rgba64) {
-            output_format.color_space = COLORSPACE_sRGB;
+            output_format.color_space = get_rgb_primaries(properties);
             output_format.gamma_curve = getOutputGamma(properties);
             chain->effect_chain->add_output(output_format, OUTPUT_ALPHA_FORMAT_POSTMULTIPLIED);
             chain->effect_chain->set_dither_bits(16);
         } else {
-            output_format.color_space = COLORSPACE_sRGB;
+            output_format.color_space = format == mlt_image_opengl_texture
+                                            ? COLORSPACE_sRGB
+                                            : get_rgb_primaries(properties);
             output_format.gamma_curve = getOutputGamma(properties);
             chain->effect_chain->add_output(output_format, OUTPUT_ALPHA_FORMAT_POSTMULTIPLIED);
             chain->effect_chain->set_dither_bits(8);
@@ -376,6 +426,7 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
         // Delete all the created Effect instances to avoid memory leaks.
         dispose_movit_effects(leaf_service, frame);
 
+        set_output_colors(properties, mlt_service_profile(leaf_service), format);
         getOutputGamma(properties);
         mlt_properties_set_int(properties,
                                "full_range",
@@ -653,19 +704,26 @@ static MltInput *create_input(mlt_properties properties,
     switch (format) {
     case mlt_image_rgba:
     case mlt_image_rgba64:
-        // TODO: Get the color space if available.
-        input->useFlatInput(FORMAT_RGBA_POSTMULTIPLIED_ALPHA, width, height);
+        input->useFlatInput(FORMAT_RGBA_POSTMULTIPLIED_ALPHA,
+                            width,
+                            height,
+                            get_rgb_primaries(properties),
+                            getInputGamma(properties, GAMMA_REC_709));
         break;
 
     case mlt_image_rgb:
-        // TODO: Get the color space if available.
-        input->useFlatInput(FORMAT_RGB, width, height);
+        input->useFlatInput(FORMAT_RGB,
+                            width,
+                            height,
+                            get_rgb_primaries(properties),
+                            getInputGamma(properties, GAMMA_REC_709));
         break;
 
     case mlt_image_yuv420p: {
         ImageFormat image_format = {};
         YCbCrFormat ycbcr_format = {};
         get_format_from_properties(properties, &image_format, &ycbcr_format);
+        image_format.gamma_curve = getInputGamma(properties, image_format.gamma_curve);
         ycbcr_format.chroma_subsampling_x = ycbcr_format.chroma_subsampling_y = 2;
         input->useYCbCrInput(image_format, ycbcr_format, width, height);
     } break;
@@ -674,6 +732,7 @@ static MltInput *create_input(mlt_properties properties,
         ImageFormat image_format = {};
         YCbCrFormat ycbcr_format = {};
         get_format_from_properties(properties, &image_format, &ycbcr_format);
+        image_format.gamma_curve = getInputGamma(properties, image_format.gamma_curve);
         ycbcr_format.chroma_subsampling_x = 2;
         ycbcr_format.chroma_subsampling_y = 1;
         input->useYCbCrInput(image_format, ycbcr_format, width, height);
@@ -683,6 +742,7 @@ static MltInput *create_input(mlt_properties properties,
         ImageFormat image_format = {};
         YCbCrFormat ycbcr_format = {};
         get_format_from_properties(properties, &image_format, &ycbcr_format);
+        image_format.gamma_curve = getInputGamma(properties, image_format.gamma_curve);
         ycbcr_format.chroma_subsampling_x = 2;
         ycbcr_format.chroma_subsampling_y = 2;
         ycbcr_format.num_levels = 1024;
@@ -693,6 +753,7 @@ static MltInput *create_input(mlt_properties properties,
         ImageFormat image_format = {};
         YCbCrFormat ycbcr_format = {};
         get_format_from_properties(properties, &image_format, &ycbcr_format);
+        image_format.gamma_curve = getInputGamma(properties, image_format.gamma_curve);
         ycbcr_format.chroma_subsampling_x = 1;
         ycbcr_format.chroma_subsampling_y = 1;
         ycbcr_format.num_levels = 1024;

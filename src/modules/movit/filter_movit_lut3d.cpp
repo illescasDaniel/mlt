@@ -133,37 +133,14 @@ std::shared_ptr<Lut> read_cube(const char *path, std::string &why)
     return lut;
 }
 
-// R'G'B' to Y'CbCr, all of them from 0 to 1 and -0.5 to 0.5.
-Eigen::Matrix3d to_ycbcr(double kr, double kb)
-{
-    const double kg = 1.0 - kr - kb;
-    Eigen::Matrix3d m;
-    m << kr, kg, kb,                                             //
-        -kr / (2.0 * (1.0 - kb)), -kg / (2.0 * (1.0 - kb)), 0.5, //
-        0.5, -kg / (2.0 * (1.0 - kr)), -kb / (2.0 * (1.0 - kr));
-    return m;
-}
-
 // Looks up the video signal, the encoded R'G'B' of the video that is made, in the table, with tetrahedral interpolation.
 //
-// movit works in linear light with sRGB primaries, so the shader goes to the signal and back, with two things to know:
-//
-// - HLG: movit's gamma effects have the HLG curve, but they register uniform_c for its upper half (clog) too. So all of it is
-//   the polynomial of the lower half, which is a fit of Rec. 709. Going in and out undo each other, so that only shows where
-//   something works in between, like here. The same polynomials are used here, or black would not stay black.
-//   At 0 and below, movit's effects give 0, and so do these.
-// - Y'CbCr: movit.convert reads and writes BT.2020 with the matrix of Rec. 709. That cancels out for everything that only
-//   passes through, but the R'G'B' in between is not the one other programs see, and the table expects that one. The
-//   primaries that it writes are those of the frame, also when the video has others.
-//
-// Should either be corrected in movit or movit.convert, it has to change here too: validate/lut3d.py in melty shows it.
+// movit works in linear light with sRGB primaries, so the shader goes to the signal and back: the primaries that
+// movit.convert writes, and the curve of the video.
 class Lut3dEffect : public Effect
 {
 public:
-    Lut3dEffect(std::shared_ptr<Lut> lut,
-                Colorspace primaries,
-                const Eigen::Matrix3d &to_signal,
-                bool hlg)
+    Lut3dEffect(std::shared_ptr<Lut> lut, Colorspace primaries, bool hlg)
         : m_lut(lut)
         , m_hlg(hlg)
     {
@@ -174,15 +151,11 @@ public:
         register_uniform_vec3("domain_scale", m_uniform_domain_scale);
         register_uniform_mat3("to_primaries", &m_to_primaries);
         register_uniform_mat3("from_primaries", &m_from_primaries);
-        register_uniform_mat3("to_signal", &m_to_signal);
-        register_uniform_mat3("from_signal", &m_from_signal);
-        m_to_signal = to_signal;
         m_to_primaries = Eigen::Matrix3d::Identity();
         if (primaries != COLORSPACE_sRGB)
             m_to_primaries = ColorspaceConversionEffect::get_xyz_matrix(primaries).inverse()
                              * ColorspaceConversionEffect::get_xyz_matrix(COLORSPACE_sRGB);
         m_from_primaries = m_to_primaries.inverse();
-        m_from_signal = m_to_signal.inverse();
         for (int i = 0; i < 3; ++i) {
             m_uniform_domain_min[i] = m_lut->domain_min[i];
             m_uniform_domain_scale[i] = (m_lut->size - 1)
@@ -207,14 +180,13 @@ public:
                              + "\n#define LUT_TILES " + std::to_string(tiles()) + "\n";
         shader += m_hlg ? R"(
 vec3 PREFIX(encode)(vec3 x) {
-	vec3 s = sqrt(clamp(x, 0.0, 1.0));
-	s = -0.08541688528 + (1.292793370 + (-0.4070417645 + (0.2923891828 - 0.09273699351 * s) * s) * s) * s;
-	return mix(vec3(0.0), s, vec3(greaterThan(x, vec3(0.0))));
+	x = clamp(x, 0.0, 1.0);
+	return mix(sqrt(3.0 * x), 0.17883277 * log(max(12.0 * x - 0.28466892, vec3(0.1))) + 0.55991073, vec3(greaterThan(x, vec3(1.0 / 12.0))));
 }
 
 vec3 PREFIX(decode)(vec3 x) {
-	vec3 l = 0.005137028744 + (0.09802596889 + (0.7255768864 + (0.2135067966 - 0.04225094667 * x) * x) * x) * x;
-	return mix(vec3(0.0), l, vec3(greaterThan(x, vec3(0.0))));
+	x = max(x, vec3(0.0));
+	return mix(x * x / 3.0, (exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0, vec3(greaterThan(x, vec3(0.5))));
 }
 )"
                         : R"(
@@ -251,9 +223,9 @@ vec3 PREFIX(lookup)(vec3 v) {
 vec4 FUNCNAME(vec2 tc) {
 	vec4 pixel = INPUT(tc);
 	if (pixel.a <= 0.0 || PREFIX(amount) <= 0.0) return pixel;
-	vec3 signal = PREFIX(to_signal) * PREFIX(encode)(PREFIX(to_primaries) * (pixel.rgb / pixel.a));
+	vec3 signal = PREFIX(encode)(PREFIX(to_primaries) * (pixel.rgb / pixel.a));
 	signal = mix(signal, PREFIX(lookup)(signal), PREFIX(amount));
-	return vec4(PREFIX(from_primaries) * PREFIX(decode)(PREFIX(from_signal) * signal) * pixel.a, pixel.a);
+	return vec4(PREFIX(from_primaries) * PREFIX(decode)(signal) * pixel.a, pixel.a);
 }
 
 #undef LUT_SIZE
@@ -315,7 +287,7 @@ private:
     std::shared_ptr<Lut> m_lut;
     bool m_hlg;
     float m_strength = 1.f;
-    Eigen::Matrix3d m_to_primaries, m_from_primaries, m_to_signal, m_from_signal;
+    Eigen::Matrix3d m_to_primaries, m_from_primaries;
     float m_uniform_domain_min[3], m_uniform_domain_scale[3], m_uniform_amount = 1.f;
     GLint m_uniform_lut = 0;
     GLuint m_texture = 0;
@@ -372,16 +344,17 @@ static int get_image(mlt_frame frame,
                                                              position,
                                                              length));
 
-    // The signal is the one of the video that is made: what movit.convert writes for this frame (see there), read with
-    // the matrix of the video.
+    // The signal is the one of the video that is made: what movit.convert writes for this frame (see there).
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
     mlt_profile profile = mlt_service_profile(MLT_FILTER_SERVICE(filter));
-    const int video = profile ? profile->colorspace : mlt_colorspace_bt709;
+    const bool wide = profile && profile->colorspace == mlt_colorspace_bt2020_ncl;
     const bool hlg = mlt_image_color_trc_id(
                          mlt_properties_get(frame_properties, "consumer.color_trc"))
                      == mlt_color_trc_arib_std_b67;
     Colorspace primaries = COLORSPACE_REC_709;
-    switch (mlt_image_color_pri_id(mlt_properties_get(frame_properties, "color_primaries"))) {
+    switch (wide
+                ? mlt_color_pri_bt2020
+                : mlt_image_color_pri_id(mlt_properties_get(frame_properties, "color_primaries"))) {
     case mlt_color_pri_bt470bg:
         primaries = COLORSPACE_REC_601_625;
         break;
@@ -394,21 +367,15 @@ static int get_image(mlt_frame frame,
     default:
         break;
     }
-    Eigen::Matrix3d to_signal = Eigen::Matrix3d::Identity();
-    if (video == mlt_colorspace_bt2020_ncl)
-        to_signal = to_ycbcr(0.2627, 0.0593).inverse() * to_ycbcr(0.2126, 0.0722);
     // Another table is another chain, and so are other colours.
-    const std::string fingerprint = path + "|" + std::to_string(primaries) + "|"
-                                    + std::to_string(video) + (hlg ? "|hlg" : "");
+    const std::string fingerprint = path + "|" + std::to_string(primaries) + (hlg ? "|hlg" : "");
     mlt_properties_set_string(properties, "_movit fingerprint", fingerprint.c_str());
     GlslManager::get_instance()->unlock_service(frame);
     if (!lut)
         return 0; // the picture as it was: an error here would give a white one
 
     GlslManager::set_effect_input(MLT_FILTER_SERVICE(filter), frame, (mlt_service) *image);
-    GlslManager::set_effect(MLT_FILTER_SERVICE(filter),
-                            frame,
-                            new Lut3dEffect(lut, primaries, to_signal, hlg));
+    GlslManager::set_effect(MLT_FILTER_SERVICE(filter), frame, new Lut3dEffect(lut, primaries, hlg));
     *image = (uint8_t *) MLT_FILTER_SERVICE(filter);
     return error;
 }
