@@ -1,6 +1,6 @@
 /*
  * producer_melt.c -- load from melt command line syntax
- * Copyright (C) 2003-2025 Meltytech, LLC
+ * Copyright (C) 2003-2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <framework/mlt.h>
 
@@ -73,6 +74,17 @@ mlt_producer producer_melt_file_init(mlt_profile profile,
     return result;
 }
 
+// Tell the user about something that can not be made, and melt, which then exits with an error.
+static void not_loaded(mlt_field field, const char *type, const char *id)
+{
+    fprintf(stderr,
+            "Failed to load the %s \"%s\"; -query %ss lists the known ones.\n",
+            type,
+            id,
+            type);
+    mlt_properties_set_int(mlt_field_properties(field), "_melt_error", 1);
+}
+
 static void track_service(mlt_field field, void *service, mlt_destructor destructor)
 {
     mlt_properties properties = mlt_field_properties(field);
@@ -101,6 +113,8 @@ static mlt_filter create_attach(mlt_profile profile, mlt_field field, char *id, 
     mlt_filter filter = mlt_factory_filter(profile, temp, arg);
     if (filter != NULL)
         track_service(field, filter, (mlt_destructor) mlt_filter_close);
+    else
+        not_loaded(field, "filter", temp);
     free(temp);
     return filter;
 }
@@ -115,6 +129,8 @@ static mlt_filter create_filter(mlt_profile profile, mlt_field field, char *id, 
     if (filter != NULL) {
         mlt_field_plant_filter(field, filter, track);
         track_service(field, filter, (mlt_destructor) mlt_filter_close);
+    } else {
+        not_loaded(field, "filter", temp);
     }
     free(temp);
     return filter;
@@ -130,6 +146,8 @@ static mlt_transition create_transition(mlt_profile profile, mlt_field field, ch
     if (transition != NULL) {
         mlt_field_plant_transition(field, transition, track, track + 1);
         track_service(field, transition, (mlt_destructor) mlt_transition_close);
+    } else {
+        not_loaded(field, "transition", temp);
     }
     free(temp);
     return transition;
@@ -144,8 +162,43 @@ static mlt_link create_link(mlt_field field, char *id)
     mlt_link link = mlt_factory_link(temp, arg);
     if (link != NULL)
         track_service(field, link, (mlt_destructor) mlt_link_close);
+    else
+        not_loaded(field, "link", temp);
     free(temp);
     return link;
+}
+
+// The options that only the melt program itself uses.
+// -abort does nothing any more, but editors still give it.
+static int is_melt_option(const char *arg)
+{
+    const char *options[] = {"-jack",
+                             "-getc",
+                             "-silent",
+                             "-quiet",
+                             "-verbose",
+                             "-timings",
+                             "-debug",
+                             "-progress",
+                             "-progress2",
+                             "-setlocale",
+                             "-abort"};
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+        if (!strcmp(arg, options[i]))
+            return 1;
+    return 0;
+}
+
+// Whether this is name=value. A file with that very name is a file.
+static int is_property(const char *arg)
+{
+    const char *equals = strchr(arg, '=');
+    // Prevent interpreting URL with parameters as a property.
+    // This does not support property names containing a colon.
+    const char *colon = strchr(arg, ':');
+    struct stat info;
+    return equals && (!colon || colon > equals)
+           && (mlt_stat(arg, &info) != 0 || !S_ISREG(info.st_mode));
 }
 
 mlt_producer producer_melt_init(mlt_profile profile,
@@ -331,7 +384,7 @@ mlt_producer producer_melt_init(mlt_profile profile,
                 if (mix != NULL) {
                     char *id = strdup(argv[++i]);
                     char *arg = strchr(id, ':');
-                    mlt_field field = mlt_tractor_field(mix);
+                    mlt_field mix_field = mlt_tractor_field(mix);
                     mlt_transition transition = NULL;
                     if (arg != NULL)
                         *arg++ = '\0';
@@ -339,12 +392,14 @@ mlt_producer producer_melt_init(mlt_profile profile,
                     if (transition != NULL) {
                         properties = MLT_TRANSITION_PROPERTIES(transition);
                         mlt_properties_inherit(properties, group);
-                        mlt_field_plant_transition(field, transition, 0, 1);
+                        mlt_field_plant_transition(mix_field, transition, 0, 1);
                         mlt_properties_set_position(properties, "in", 0);
                         mlt_properties_set_position(properties,
                                                     "out",
                                                     mlt_producer_get_out((mlt_producer) mix));
                         mlt_transition_close(transition);
+                    } else {
+                        not_loaded(field, "transition", id);
                     }
                     free(id);
                 } else {
@@ -418,10 +473,7 @@ mlt_producer producer_melt_init(mlt_profile profile,
                         mlt_properties_inherit(properties, group);
                     }
                 }
-            } else if (strchr(argv[i], '=') && strstr(argv[i], "<?xml") != argv[i] &&
-                       // Prevent interpreting URL with parameters as a property.
-                       // This does not support property names containing a colon.
-                       (!strchr(argv[i], ':') || strchr(argv[i], ':') > strchr(argv[i], '='))) {
+            } else if (strstr(argv[i], "<?xml") != argv[i] && is_property(argv[i])) {
                 mlt_properties_parse(properties, argv[i]);
             } else if (argv[i][0] != '-') {
                 if (chain == NULL && producer != NULL && !mlt_producer_is_cut(producer))
@@ -454,10 +506,12 @@ mlt_producer producer_melt_init(mlt_profile profile,
                     || !strcmp(argv[i], "-repository")) {
                     i += 2;
                     backtrack = 1;
+                } else if (!is_melt_option(argv[i])) {
+                    fprintf(stderr, "Unknown option \"%s\"; see melt -help.\n", argv[i]);
+                    mlt_properties_set_int(field_properties, "_melt_error", 1);
                 }
 
-                while (argv[i] != NULL && strchr(argv[i], '=')
-                       && (!strchr(argv[i], ':') || strchr(argv[i], ':') > strchr(argv[i], '='))) {
+                while (argv[i] != NULL && is_property(argv[i])) {
                     i++;
                     backtrack = 1;
                 }
@@ -484,6 +538,8 @@ mlt_producer producer_melt_init(mlt_profile profile,
     mlt_properties props = MLT_TRACTOR_PROPERTIES(tractor);
     mlt_properties_set_data(props, "group", group, 0, (mlt_destructor) mlt_properties_close, NULL);
     mlt_properties_set_data(props, "first_producer", first_producer, 0, NULL, NULL);
+    if (mlt_properties_get_int(field_properties, "_melt_error"))
+        mlt_properties_set_int(props, "_melt_error", 1);
     mlt_properties_set_position(props,
                                 "length",
                                 mlt_producer_get_out(MLT_MULTITRACK_PRODUCER(multitrack)) + 1);

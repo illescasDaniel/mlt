@@ -109,7 +109,7 @@ static int rbpitch_get_audio(mlt_frame frame,
         rubberband_frequency = requested_frequency;
         timeratio = (double) requested_samples / (double) *samples;
     }
-    rubberband_frequency = CLAMP(rubberband_frequency, 10000, 300000);
+    rubberband_frequency = CLAMP(rubberband_frequency, 10000, 192000);
 
     // Protect the RubberBandStretcher instance.
     mlt_service_lock(MLT_FILTER_SERVICE(filter));

@@ -66,6 +66,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <wchar.h>
 
 #define POSITION_INITIAL (-2)
@@ -114,7 +115,11 @@ struct producer_avformat_s
     int video_seekable;
     int seekable; /// This one is used for both audio and file level seekability.
     atomic_int_fast64_t current_position;
-    int64_t last_source_index;
+    double current_time;  // seconds of the picture in video_frame
+    AVFrame *next_frame;  // the picture after it, decoded but not due yet
+    double next_time;     // seconds of the picture in next_frame
+    double decoded_time;  // seconds of the last picture from the decoder, NAN if unknown
+    int video_in_decoder; // packets sent since the last seek that gave no picture yet
     mlt_position nonseek_position;
     atomic_int top_field_first;
     int progressive;
@@ -122,6 +127,9 @@ struct producer_avformat_s
     int audio_buffer_size[MAX_AUDIO_STREAMS];
     uint8_t *decode_buffer[MAX_AUDIO_STREAMS];
     int audio_used[MAX_AUDIO_STREAMS];
+    int audio_started[MAX_AUDIO_STREAMS]; // the time of audio_buffer was compared since the last seek
+    int64_t audio_gap[MAX_AUDIO_STREAMS];   // samples of silence that belong into audio_buffer...
+    int audio_gap_start[MAX_AUDIO_STREAMS]; // ...after this many samples
     int audio_streams;
     int audio_max_stream;
     int total_channels;
@@ -512,7 +520,8 @@ static char *filter_restricted(const char *in)
 /** Map a timestamp in seconds to a source-frame index.
 
  *  Below 1 fps, truncate so the source frame stays up for its whole period.
- *  At 1 fps and above, rounds to the nearest source frame.
+ *  At 1 fps and above, rounds to the nearest source frame. In the middle between two that is the
+ *  first one: the second has not begun.
  */
 
 static int64_t source_frame_index(double seconds, double source_fps)
@@ -521,7 +530,58 @@ static int64_t source_frame_index(double seconds, double source_fps)
         return 0;
     if (source_fps < 1.0)
         return (int64_t) floor(seconds * source_fps);
-    return (int64_t) (seconds * source_fps + 0.5);
+    return (int64_t) ceil(seconds * source_fps - 0.5 - 1e-6);
+}
+
+/** Which picture belongs to a moment of the source. */
+
+struct picture_choice
+{
+    double seconds;    // the moment
+    double source_fps; // nominal
+    double tolerance;  // of timestamps, in seconds
+    int64_t index;     // of the nearest source frame
+    int is_live;       // can't seek: takes what comes
+    int is_constant;   // video with a constant frame rate, shows the nearest picture
+};
+
+static struct picture_choice choose_picture(producer_avformat self,
+                                            double seconds,
+                                            double source_fps)
+{
+    mlt_properties properties = MLT_PRODUCER_PROPERTIES(self->parent);
+    struct picture_choice choice = {seconds, source_fps, 0.001};
+
+    choice.index = source_frame_index(seconds, source_fps);
+    choice.is_live = !self->video_seekable;
+    choice.is_constant = source_fps > 23.0
+                         && !mlt_properties_get_int(properties, "meta.media.variable_frame_rate");
+    // Containers round to milliseconds, and cameras are a little early or late
+    if (source_fps > 0.0)
+        choice.tolerance = CLAMP(0.1 / source_fps, 0.001, 0.004);
+    return choice;
+}
+
+/** Has the picture at \p time begun, or is it still the turn of the one before it at \p previous?
+ *
+ *  A picture stays until the next one begins. Only between the evenly spaced pictures of video with a
+ *  constant frame rate, the next one may come up to half a source frame early.
+ */
+
+static int is_picture_due(const struct picture_choice *choice, double previous, double time)
+{
+    return choice->is_live || time <= choice->seconds + choice->tolerance
+           || (choice->is_constant && !((time - previous) * choice->source_fps >= 1.5)
+               && source_frame_index(time, choice->source_fps) <= choice->index);
+}
+
+/** Can no picture after the one at \p time be due? */
+
+static int is_last_due_picture(const struct picture_choice *choice, double time)
+{
+    return time >= choice->seconds - 0.001
+           || ((choice->is_live || choice->is_constant)
+               && source_frame_index(time, choice->source_fps) >= choice->index);
 }
 
 static AVRational guess_frame_rate(producer_avformat self, AVStream *stream)
@@ -789,15 +849,21 @@ static mlt_properties find_default_streams(producer_avformat self)
     return meta_media;
 }
 
-static void get_aspect_ratio(mlt_properties properties,
-                             AVStream *stream,
-                             AVCodecParameters *codec_params)
+/** The sample aspect ratio of the pictures in the file, before they are rotated. */
+
+static AVRational stream_aspect_ratio(AVStream *stream)
 {
     AVRational sar = stream->sample_aspect_ratio;
     if (sar.num <= 0 || sar.den <= 0)
-        sar = codec_params->sample_aspect_ratio;
+        sar = stream->codecpar->sample_aspect_ratio;
     if (sar.num <= 0 || sar.den <= 0)
         sar.num = sar.den = 1;
+    return sar;
+}
+
+static void get_aspect_ratio(mlt_properties properties, AVStream *stream)
+{
+    AVRational sar = stream_aspect_ratio(stream);
     mlt_properties_set_int(properties, "meta.media.sample_aspect_num", sar.num);
     mlt_properties_set_int(properties, "meta.media.sample_aspect_den", sar.den);
     mlt_properties_set_double(properties, "aspect_ratio", av_q2d(sar));
@@ -896,6 +962,24 @@ static char *parse_url(mlt_profile profile,
     return result;
 }
 
+/** Open a file or URL. A file with that very name is never the pattern of an image sequence. */
+
+static int open_input(AVFormatContext **context,
+                      const char *filename,
+                      const AVInputFormat *format,
+                      AVDictionary **params)
+{
+    AVDictionary *own = NULL;
+    struct stat info;
+    if (!params)
+        params = &own;
+    if (filename && strchr(filename, '%') && mlt_stat(filename, &info) == 0)
+        av_dict_set(params, "pattern_type", "none", AV_DICT_DONT_OVERWRITE);
+    int error = avformat_open_input(context, filename, format, params);
+    av_dict_free(&own);
+    return error;
+}
+
 static enum AVPixelFormat pick_pix_fmt(enum AVPixelFormat pix_fmt)
 {
     switch (pix_fmt) {
@@ -918,6 +1002,18 @@ static enum AVPixelFormat pick_pix_fmt(enum AVPixelFormat pix_fmt)
     default:
         return AV_PIX_FMT_YUV422P;
     }
+}
+
+/** The colour space of a picture in the requested format: that of the file if there is no request. */
+
+static int pick_colorspace(producer_avformat self,
+                           mlt_image_format requested,
+                           int profile_colorspace)
+{
+    // RGB has no matrix. When it does become Y'CbCr, the profile says with which one.
+    return requested == mlt_image_none && self->yuv_colorspace != mlt_colorspace_rgb
+               ? self->yuv_colorspace
+               : profile_colorspace;
 }
 
 static mlt_image_format pick_image_format(enum AVPixelFormat pix_fmt,
@@ -956,8 +1052,14 @@ static mlt_image_format pick_image_format(enum AVPixelFormat pix_fmt,
             return mlt_image_yuv422p16;
         case AV_PIX_FMT_RGBA64LE:
             return mlt_image_rgba64;
-        default:
+        default: {
+            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pix_fmt);
+            // Stay in RGB: Y'CbCr needs a matrix and loses the colour of every other pixel
+            if (desc && (desc->flags & AV_PIX_FMT_FLAG_RGB)
+                && !(desc->flags & (AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_BAYER)))
+                return desc->comp[0].depth > 8 ? mlt_image_rgba64 : mlt_image_rgb;
             current_format = mlt_image_yuv422;
+        }
         }
     }
     if (pix_fmt == AV_PIX_FMT_BAYER_RGGB16LE) {
@@ -1022,7 +1124,7 @@ static int get_basic_info(producer_avformat self, mlt_profile profile, const cha
         mlt_properties_set_int(properties, "seekable", self->seekable);
         self->dummy_context = format;
         self->video_format = NULL;
-        if (avformat_open_input(&self->video_format, filename, NULL, NULL) < 0) {
+        if (open_input(&self->video_format, filename, NULL, NULL) < 0) {
             // Reopen failed: keep the already probed context
             self->video_format = self->dummy_context;
             self->dummy_context = NULL;
@@ -1038,7 +1140,7 @@ static int get_basic_info(producer_avformat self, mlt_profile profile, const cha
         AVCodecParameters *codec_params = format->streams[self->video_index]->codecpar;
         mlt_properties_set_int(properties, "width", codec_params->width);
         mlt_properties_set_int(properties, "height", codec_params->height);
-        get_aspect_ratio(properties, format->streams[self->video_index], codec_params);
+        get_aspect_ratio(properties, format->streams[self->video_index]);
 
         int pix_fmt = self->vfilter_out ? av_buffersink_get_format(self->vfilter_out)
                       : self->hwaccel.filter_out
@@ -1170,9 +1272,7 @@ static int setup_hwaccel_filters(producer_avformat self,
                            frame_rate,
                            AV_OPT_SEARCH_CHILDREN);
 
-    AVRational sar;
-    sar.num = mlt_properties_get_int(properties, "meta.media.sample_aspect_num");
-    sar.den = FFMAX(mlt_properties_get_int(properties, "meta.media.sample_aspect_den"), 1);
+    AVRational sar = stream_aspect_ratio(stream);
     if (ret >= 0)
         ret = av_opt_set_q(self->hwaccel.filter_in, "sar", sar, AV_OPT_SEARCH_CHILDREN);
 
@@ -1393,17 +1493,32 @@ static int setup_video_filters(producer_avformat self)
     int width = codec_params->width;
     int height = codec_params->height;
     int pix_fmt = codec_params->format;
+#if LIBAVFILTER_VERSION_INT >= ((9 << 16) + (16 << 8) + 100)
+    int colorspace = codec_params->color_space;
+    int color_range = codec_params->color_range;
+#endif
+#if LIBAVFILTER_VERSION_INT >= ((12 << 16) + (5 << 8) + 100)
+    int chroma_location = codec_params->chroma_location;
+#endif
 
     if (self->video_frame) {
         width = self->video_frame->width;
         height = self->video_frame->height;
         pix_fmt = self->video_frame->format;
+#if LIBAVFILTER_VERSION_INT >= ((9 << 16) + (16 << 8) + 100)
+        colorspace = self->video_frame->colorspace;
+        color_range = self->video_frame->color_range;
+#endif
+#if LIBAVFILTER_VERSION_INT >= ((12 << 16) + (5 << 8) + 100)
+        chroma_location = self->video_frame->chroma_location;
+#endif
     }
     self->vfilter_graph = avfilter_graph_alloc();
 
     // From ffplay.c:configure_video_filters().
     char buffersrc_args[256];
     AVRational frame_rate = guess_frame_rate(self, stream);
+    AVRational sar = stream_aspect_ratio(stream);
     snprintf(buffersrc_args,
              sizeof(buffersrc_args),
              "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:frame_rate=%d/%d",
@@ -1412,10 +1527,21 @@ static int setup_video_filters(producer_avformat self)
              pix_fmt,
              stream->time_base.num,
              stream->time_base.den,
-             mlt_properties_get_int(properties, "meta.media.sample_aspect_num"),
-             FFMAX(mlt_properties_get_int(properties, "meta.media.sample_aspect_den"), 1),
+             sar.num,
+             sar.den,
              frame_rate.num,
              FFMAX(frame_rate.den, 1));
+#if LIBAVFILTER_VERSION_INT >= ((9 << 16) + (16 << 8) + 100)
+    // Without them the graph takes the first frame for a change of its colours, and warns
+    av_strlcatf(buffersrc_args,
+                sizeof(buffersrc_args),
+                ":colorspace=%d:range=%d",
+                colorspace,
+                color_range);
+#endif
+#if LIBAVFILTER_VERSION_INT >= ((12 << 16) + (5 << 8) + 100)
+    av_strlcatf(buffersrc_args, sizeof(buffersrc_args), ":chroma_location=%d", chroma_location);
+#endif
 
     int result = avfilter_graph_create_filter(&self->vfilter_in,
                                               avfilter_get_by_name("buffer"),
@@ -1609,7 +1735,7 @@ static int producer_open(
     char *filename = parse_url(profile, URL, &format, &params);
 
     // Now attempt to open the file or device with filename
-    error = avformat_open_input(&self->video_format, filename, format, &params) < 0;
+    error = open_input(&self->video_format, filename, format, &params) < 0;
     if (error)
         // If the URL is a network stream URL, then we probably need to open with full URL
         error = avformat_open_input(&self->video_format, URL, format, &params) < 0;
@@ -1636,7 +1762,7 @@ static int producer_open(
             // Initialize position info
             self->first_pts = AV_NOPTS_VALUE;
             self->last_position = POSITION_INITIAL;
-            self->last_source_index = POSITION_INVALID;
+            self->decoded_time = NAN;
 
             AVDictionaryEntry *hwaccel = av_dict_get(params, "hwaccel", NULL, 0);
             AVDictionaryEntry *hwaccel_device = av_dict_get(params, "hwaccel_device", NULL, 0);
@@ -1726,7 +1852,7 @@ static int producer_open(
                 // TODO: Is this really necessary?
                 if (self->audio_index != -1 && self->video_index != -1) {
                     if (self->seekable
-                        && avformat_open_input(&self->audio_format, filename, NULL, NULL) < 0) {
+                        && open_input(&self->audio_format, filename, NULL, NULL) < 0) {
                         // Reopen failed: fail like the first open
                         avformat_close_input(&self->video_format);
                         error = 1;
@@ -1782,6 +1908,12 @@ static int producer_open(
         pthread_mutex_unlock(&self->audio_mutex);
         pthread_mutex_unlock(&self->video_mutex);
     }
+
+    // Every frame tries again, once is enough to tell
+    if (error && !test_open && !mlt_properties_get_int(properties, "_open_failed")) {
+        mlt_log_error(MLT_PRODUCER_SERVICE(self->parent), "failed to open \"%s\"\n", URL);
+        mlt_properties_set_int(properties, "_open_failed", 1);
+    }
     mlt_events_unblock(properties, self->parent);
 
     return error;
@@ -1803,6 +1935,7 @@ static void prepare_reopen(producer_avformat self)
     }
     avcodec_free_context(&self->video_codec);
     av_frame_unref(self->video_frame);
+    av_frame_unref(self->next_frame);
     av_buffer_unref(&self->hwaccel.device_ctx);
     self->hwaccel.device_ctx = NULL;
     if (self->seekable && self->audio_format)
@@ -1975,8 +2108,10 @@ static void seek_and_flush_video(producer_avformat self,
     // Remove the cached info relating to the previous position
     self->current_position = POSITION_INVALID;
     self->last_position = POSITION_INVALID;
-    self->last_source_index = POSITION_INVALID;
+    self->decoded_time = NAN;
+    self->video_in_decoder = 0;
     av_frame_unref(self->video_frame);
+    av_frame_unref(self->next_frame);
 }
 
 /** Seek to some seconds before the end of the video stream.
@@ -2010,7 +2145,7 @@ static int seek_video_before_end(producer_avformat self, double requested_second
 
 static int seek_video(producer_avformat self,
                       mlt_position position,
-                      int64_t req_position,
+                      double requested_seconds,
                       int preseek)
 {
     mlt_producer producer = self->parent;
@@ -2026,10 +2161,6 @@ static int seek_video(producer_avformat self,
         // Fetch the video format context
         AVFormatContext *context = self->video_format;
 
-        // We may want to use the source fps if available
-        double source_fps = mlt_properties_get_double(properties, "meta.media.frame_rate_num")
-                            / mlt_properties_get_double(properties, "meta.media.frame_rate_den");
-
         if (self->first_pts == AV_NOPTS_VALUE && self->last_position == POSITION_INITIAL)
             find_first_pts(self, self->video_index);
 
@@ -2040,8 +2171,8 @@ static int seek_video(producer_avformat self,
                    || position - self->video_expected >= seek_threshold
                    || self->last_position < 0) {
             // Calculate the timestamp for the requested frame
-            int64_t timestamp = req_position / (av_q2d(self->video_time_base) * source_fps);
-            if (req_position <= 0)
+            int64_t timestamp = requested_seconds / av_q2d(self->video_time_base);
+            if (position <= 0)
                 timestamp = 0;
             else if (self->first_pts != AV_NOPTS_VALUE)
                 timestamp += self->first_pts;
@@ -2773,7 +2904,13 @@ static void convert_image(producer_avformat self,
     if (primaries == mlt_color_pri_none)
         primaries = mlt_color_pri_bt709;
     // Only the matrix is taken off for RGB: the values still have the primaries of the file.
-    if (colorspace == mlt_colorspace_rgb && self->color_primaries == mlt_color_pri_bt2020)
+    // Not every container says that RGB has no matrix.
+    const AVPixFmtDescriptor *src_desc = av_pix_fmt_desc_get(pix_fmt);
+    int stays_rgb = src_desc && (src_desc->flags & AV_PIX_FMT_FLAG_RGB)
+                    && (*format == mlt_image_rgb || *format == mlt_image_rgba
+                        || *format == mlt_image_rgba64);
+    if ((colorspace == mlt_colorspace_rgb || stays_rgb)
+        && self->color_primaries == mlt_color_pri_bt2020)
         primaries = mlt_color_pri_bt2020;
     mlt_properties_set_int(frame_properties, "color_primaries", primaries);
     mlt_properties_set_int(frame_properties, "colorspace", colorspace);
@@ -2969,6 +3106,15 @@ static mlt_frame get_cached_picture(producer_avformat self,
     return self->held_picture;
 }
 
+/** Put the packet that was just read back: the next request needs it. */
+
+static void unread_packet(producer_avformat self)
+{
+    pthread_mutex_lock(&self->packets_mutex);
+    mlt_deque_push_front(self->vpackets, av_packet_clone(&self->pkt));
+    pthread_mutex_unlock(&self->packets_mutex);
+}
+
 /** Get an image from a frame.
 */
 
@@ -3004,8 +3150,10 @@ static int producer_get_image_impl(producer_avformat self,
     // first, they are what the producer holds.
     AVFrame *held_frame = NULL;
     AVPacket *held_packet = NULL;
+    double held_time = NAN;
+    int is_held_shown = 0; // held_frame was shown before: it went through the filters
     mlt_profile profile = mlt_service_profile(MLT_PRODUCER_SERVICE(self->parent));
-    int dst_colorspace = (*format == mlt_image_none) ? self->yuv_colorspace : profile->colorspace;
+    int dst_colorspace = pick_colorspace(self, *format, profile->colorspace);
     const char *dst_color_range = mlt_properties_get(frame_properties, "consumer.color_range");
     int dst_full_range = (*format == mlt_image_none) ? self->full_range
                                                      : mlt_image_full_range(dst_color_range);
@@ -3028,6 +3176,9 @@ static int producer_get_image_impl(producer_avformat self,
         mlt_cache_close(self->image_cache);
         self->image_cache = NULL;
         av_frame_free(&self->video_frame);
+        // It is needed again: seek
+        if (self->last_position != POSITION_INITIAL)
+            self->last_position = POSITION_INVALID;
     }
 
     // Fetch the video format context
@@ -3088,23 +3239,26 @@ static int producer_get_image_impl(producer_avformat self,
     // This is the physical frame position in the source.
     double producer_fps = mlt_producer_get_fps(producer);
     double source_seconds = (producer_fps > 0.0) ? (double) position / producer_fps : 0.0;
-    int64_t req_position = source_frame_index(source_seconds, source_fps);
+    double delay = mlt_properties_get_double(properties, "video_delay");
 
     // Determines if we have to decode all frames in a sequence - when there temporal compression is used.
     const AVCodecDescriptor *descriptor = avcodec_descriptor_get(codec_params->codec_id);
     int must_decode = descriptor && !(descriptor->props & AV_CODEC_PROP_INTRA_ONLY);
 
-    double delay = mlt_properties_get_double(properties, "video_delay");
-
     // Seek if necessary
     double speed = mlt_producer_get_speed(producer);
     int preseek = must_decode && self->video_codec->has_b_frames && speed >= 0.0 && speed <= 1.0;
-    int paused = seek_video(self, position, req_position, preseek);
+    int paused = seek_video(self, position, source_seconds + 0.001 - delay, preseek);
+    int is_seeked = self->current_position == POSITION_INVALID;
 
     // Seek might have reopened the file
     context = self->video_format;
     stream = context->streams[self->video_index];
     codec_params = stream->codecpar;
+
+    // The first image request has found out whether the frame rate is constant.
+    const struct picture_choice choice = choose_picture(self, source_seconds, source_fps);
+    const int64_t req_position = choice.index;
 
     // Only change the requested image format for special cases
     *format = pick_image_format(self->vfilter_out ? av_buffersink_get_format(self->vfilter_out)
@@ -3114,7 +3268,9 @@ static int producer_get_image_impl(producer_avformat self,
     // Duplicate the last image if necessary
     if (self->video_frame && self->video_frame->linesize[0]
         && (self->pkt.stream_index == self->video_index)
-        && (paused || self->current_position >= req_position)) {
+        && (paused || is_last_due_picture(&choice, self->current_time)
+            || (self->next_frame && self->next_frame->buf[0]
+                && !is_picture_due(&choice, self->current_time, self->next_time)))) {
         // Duplicate it
         set_image_size(self, width, height);
         if ((image_size = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
@@ -3137,15 +3293,39 @@ static int producer_get_image_impl(producer_avformat self,
         }
     } else {
         int64_t int_position = 0;
-        int64_t held_position = 0;
         double seek_back = 2.0;
         int decode_errors = 0;
+        int show_held = 0;
+        int is_too_far = 0;
+        double held_packet_time = NAN;
+        // Pictures before this time were decoded without the loop filter.
+        double filtered_from = self->video_codec->skip_loop_filter != AVDISCARD_NONE
+                                       && source_fps > 0.0
+                                   ? source_seconds - 1.0 / source_fps - choice.tolerance
+                                   : -INFINITY;
 
         // Construct an AVFrame for YUV422 conversion
         if (!self->video_frame)
             self->video_frame = av_frame_alloc();
-        else
-            av_frame_unref(self->video_frame);
+        if (!self->next_frame)
+            self->next_frame = av_frame_alloc();
+        held_frame = av_frame_alloc();
+        if (!self->video_frame || !self->next_frame || !held_frame)
+            goto exit_get_image;
+
+        // The picture shown last stays if no later one is due.
+        if (self->next_frame->buf[0]) {
+            // That one was read before
+            av_frame_move_ref(held_frame, self->next_frame);
+            held_time = self->next_time;
+            if (!ignore_send_packet_result(self->video_send_result))
+                self->video_send_result = 0;
+        } else if (self->video_frame->buf[0] && !is_seeked) {
+            av_frame_move_ref(held_frame, self->video_frame);
+            held_time = self->current_time;
+            is_held_shown = 1;
+        }
+        av_frame_unref(self->video_frame);
 
         if (!self->is_thread_init) {
             pthread_cond_init(&self->packets_cond, NULL);
@@ -3154,8 +3334,9 @@ static int producer_get_image_impl(producer_avformat self,
         }
 
         while (!got_picture && ignore_send_packet_result(self->video_send_result)) {
-            int decode_held = 0;
-            if (self->video_send_result != AVERROR(EAGAIN)) {
+            // The decoder takes what it refused before a new packet
+            int is_chosen = self->video_send_result == AVERROR(EAGAIN);
+            if (!is_chosen) {
                 // Read a packet
                 if (self->pkt.stream_index == self->video_index)
                     av_packet_unref(&self->pkt);
@@ -3165,7 +3346,7 @@ static int producer_get_image_impl(producer_avformat self,
                     pthread_cond_wait(&self->packets_cond, &self->packets_mutex);
                 }
 
-                if (self->packets_thread_ret == 0) {
+                if (mlt_deque_count(self->vpackets) > 0) {
                     AVPacket *tmp = (AVPacket *) mlt_deque_pop_front(self->vpackets);
                     av_packet_ref(&self->pkt, tmp);
                     av_packet_free(&tmp);
@@ -3197,7 +3378,7 @@ static int producer_get_image_impl(producer_avformat self,
                     if (held_packet && held_packet->data) {
                         // The stream ended before the requested position: decode its last packet.
                         av_packet_move_ref(&self->pkt, held_packet);
-                        decode_held = 1;
+                        is_chosen = 1;
                     } else {
                         // Send null packets to drain decoder.
                         self->pkt.size = 0;
@@ -3210,6 +3391,7 @@ static int producer_get_image_impl(producer_avformat self,
             // We only deal with video from the selected video_index
             if (self->pkt.stream_index == self->video_index) {
                 int64_t pts = best_pts(self, self->pkt.pts, self->pkt.dts);
+                double packet_time = NAN;
                 if (pts != AV_NOPTS_VALUE) {
                     if (!self->video_seekable && self->first_pts == AV_NOPTS_VALUE)
                         self->first_pts = pts;
@@ -3217,8 +3399,8 @@ static int producer_get_image_impl(producer_avformat self,
                         pts -= self->first_pts;
                     else if (context->start_time != AV_NOPTS_VALUE)
                         pts -= context->start_time;
-                    int_position = source_frame_index(av_q2d(self->video_time_base) * pts + delay,
-                                                      source_fps);
+                    packet_time = av_q2d(self->video_time_base) * pts + delay;
+                    int_position = source_frame_index(packet_time, source_fps);
                     if (int_position == self->last_position)
                         int_position = self->last_position + 1;
                 }
@@ -3249,14 +3431,32 @@ static int producer_get_image_impl(producer_avformat self,
                 }
                 self->last_position = int_position;
 
+                // Every picture can be decoded alone: find the packet of the one that is due
+                int is_skipped = 0;
+                if (!must_decode && !is_chosen && self->pkt.data && !isnan(packet_time)) {
+                    double previous = held_packet && held_packet->data ? held_packet_time
+                                                                       : held_time;
+                    if (is_picture_due(&choice, previous, packet_time)) {
+                        is_skipped = !is_last_due_picture(&choice, packet_time);
+                    } else if (held_packet && held_packet->data) {
+                        // This one is for later, the one before it is due
+                        unread_packet(self);
+                        av_packet_unref(&self->pkt);
+                        av_packet_move_ref(&self->pkt, held_packet);
+                    } else if (held_frame->buf[0] && !self->video_in_decoder) {
+                        unread_packet(self);
+                        show_held = 1;
+                        is_skipped = 1;
+                    }
+                }
+
                 // Decode the image
-                if (must_decode || int_position >= req_position || !self->pkt.data || decode_held) {
-#if LIBAVCODEC_VERSION_MAJOR < 61
-                    self->video_codec->reordered_opaque = int_position;
-#endif
-                    if (int_position >= req_position)
+                if (!is_skipped) {
+                    if (!(packet_time < filtered_from))
                         self->video_codec->skip_loop_filter = AVDISCARD_NONE;
                     self->video_send_result = avcodec_send_packet(self->video_codec, &self->pkt);
+                    if (self->video_send_result == 0 && self->pkt.data)
+                        ++self->video_in_decoder;
                     mlt_log_debug(MLT_PRODUCER_SERVICE(producer),
                                   "decoded video packet with size %d => %d\n",
                                   self->pkt.size,
@@ -3333,22 +3533,24 @@ static int producer_get_image_impl(producer_avformat self,
                             }
                             got_picture = 1;
                             decode_errors = 0;
+                            if (self->video_in_decoder > 0)
+                                --self->video_in_decoder;
                         }
                     }
-                } else {
+                } else if (!show_held) {
                     if (!held_packet)
                         held_packet = av_packet_alloc();
                     if (held_packet) {
                         av_packet_unref(held_packet);
                         av_packet_ref(held_packet, &self->pkt);
+                        held_packet_time = packet_time;
                     }
                 }
 
                 if (got_picture) {
-                    // Get position of reordered frame
-#if LIBAVCODEC_VERSION_MAJOR < 61
-                    int_position = self->video_frame->reordered_opaque;
-#endif
+                    // Get the time of the reordered frame
+                    double time = isnan(self->decoded_time) ? source_seconds
+                                                            : self->decoded_time + 1.0 / source_fps;
                     pts = best_pts(self, self->video_frame->pts, self->video_frame->pkt_dts);
                     if (pts != AV_NOPTS_VALUE) {
                         // Some streams are not marking their key frames even though
@@ -3366,62 +3568,86 @@ static int producer_get_image_impl(producer_avformat self,
                             pts -= self->first_pts;
                         else if (context->start_time != AV_NOPTS_VALUE)
                             pts -= context->start_time;
-                        int_position = source_frame_index(av_q2d(self->video_time_base) * pts
-                                                              + delay,
-                                                          source_fps);
-                        // Decoder delay means this frame is not the packet just
-                        // sent. Below 1 fps, a timestamp that still falls on the
-                        // source frame already seen is shown on the next hold.
-                        if (source_fps > 0.0 && source_fps < 1.0 && self->last_source_index >= 0
-                            && int_position <= self->last_source_index)
-                            int_position = self->last_source_index + 1;
-                        self->last_source_index = int_position;
+                        time = av_q2d(self->video_time_base) * pts + delay;
                     }
+                    self->decoded_time = time;
 
-                    if (int_position < req_position) {
-                        got_picture = 0;
-                        if (!held_frame)
-                            held_frame = av_frame_alloc();
-                        if (held_frame) {
-                            av_frame_unref(held_frame);
-                            av_frame_move_ref(held_frame, self->video_frame);
-                            held_position = int_position;
+                    if (!is_picture_due(&choice, held_time, time)) {
+                        if (held_frame->buf[0]) {
+                            // Keep it for later, the one before it is still due
+                            av_frame_unref(self->next_frame);
+                            av_frame_move_ref(self->next_frame, self->video_frame);
+                            self->next_time = time;
+                            show_held = 1;
+                        } else if (is_seeked && seek_back > 0.0 && source_seconds > 0.0
+                                   && self->video_seekable) {
+                            // The seek went too far
+                            is_too_far = 1;
                         }
-                    } else if (int_position >= req_position)
-                        self->video_codec->skip_loop_filter = AVDISCARD_NONE;
+                    } else if (!is_last_due_picture(&choice, time)) {
+                        av_frame_unref(held_frame);
+                        av_frame_move_ref(held_frame, self->video_frame);
+                        held_time = time;
+                        is_held_shown = 0;
+                        got_picture = 0;
+                    }
+                    if (got_picture && !show_held) {
+                        self->current_time = time;
+                        is_held_shown = 0;
+                    }
                 } else if (!self->pkt.data) // draining decoder with null packets
                 {
-                    if (held_frame && held_frame->buf[0]) {
-                        int64_t held_pts = best_pts(self, held_frame->pts, held_frame->pkt_dts);
-                        if (must_decode && self->video_seekable && held_pts != AV_NOPTS_VALUE
-                            && self->video_codec->skip_loop_filter != AVDISCARD_NONE) {
-                            // The seek turned the loop filter off up to the requested position,
-                            // which does not exist. Decode the last picture again with it on.
-                            if (preseek && av_q2d(self->video_time_base) != 0)
-                                held_pts -= 2 / av_q2d(self->video_time_base);
-                            av_frame_unref(held_frame);
-                            pthread_mutex_lock(&self->packets_mutex);
-                            seek_and_flush_video(self, FFMAX(held_pts, 0), AVDISCARD_NONE);
-                            pthread_mutex_unlock(&self->packets_mutex);
-                            continue;
-                        }
+                    if (held_frame->buf[0])
                         // The stream ended before the requested position: hold its last picture.
-                        av_frame_unref(self->video_frame);
-                        av_frame_move_ref(self->video_frame, held_frame);
-                        int_position = held_position;
-                        got_picture = 1;
-                    } else if (self->video_seekable && seek_back > 0.0
-                               && self->current_position == POSITION_INVALID) {
+                        show_held = 1;
+                    else if (self->video_seekable && seek_back > 0.0
+                             && self->current_position == POSITION_INVALID)
                         // Nothing decoded since the seek: it landed after the last key frame.
+                        is_too_far = 1;
+                    if (!is_too_far)
+                        self->video_send_result = -1;
+                }
+
+                if (is_too_far) {
+                    is_too_far = 0;
+                    got_picture = 0;
+                    pthread_mutex_lock(&self->packets_mutex);
+                    if (seek_video_before_end(self, source_seconds, seek_back))
+                        seek_back = 0.0;
+                    else
+                        seek_back *= 4.0;
+                    pthread_mutex_unlock(&self->packets_mutex);
+                    filtered_from = -INFINITY;
+                    continue;
+                }
+
+                if (show_held) {
+                    if (must_decode && self->video_seekable && !is_held_shown
+                        && held_time < filtered_from) {
+                        // The seek turned the loop filter off up to the requested position, but no
+                        // picture begins there. Decode the one before it again with it on.
+                        double seconds = held_time - delay - (preseek ? 2.0 : 0.0);
+                        int64_t timestamp = seconds / av_q2d(self->video_time_base);
+                        if (self->first_pts != AV_NOPTS_VALUE)
+                            timestamp += self->first_pts;
+                        av_frame_unref(held_frame);
+                        held_time = NAN;
                         pthread_mutex_lock(&self->packets_mutex);
-                        if (seek_video_before_end(self, source_seconds, seek_back))
-                            seek_back = 0.0;
-                        else
-                            seek_back *= 4.0;
+                        seek_and_flush_video(self, FFMAX(timestamp, 0), AVDISCARD_NONE);
                         pthread_mutex_unlock(&self->packets_mutex);
+                        filtered_from = -INFINITY;
+                        show_held = 0;
+                        got_picture = 0;
                         continue;
                     }
-                    self->video_send_result = -1;
+                    av_frame_unref(self->video_frame);
+                    av_frame_move_ref(self->video_frame, held_frame);
+                    self->current_time = held_time;
+                    got_picture = 1;
+                }
+                if (got_picture) {
+                    int_position = source_frame_index(self->current_time, source_fps);
+                    self->video_codec->skip_loop_filter = AVDISCARD_NONE;
                 }
                 mlt_log_debug(MLT_PRODUCER_SERVICE(producer),
                               " got_pic %d key %d send_result %d pkt_pos %" PRId64 "\n",
@@ -3432,7 +3658,7 @@ static int producer_get_image_impl(producer_avformat self,
             }
 
             // Now handle the picture if we have one
-            if (got_picture) {
+            if (got_picture && !is_held_shown) {
                 // Detect and correct scan type
                 if (mlt_properties_get(properties, "force_progressive")) {
                     self->progressive = !!mlt_properties_get_int(properties, "force_progressive");
@@ -3497,7 +3723,8 @@ static int producer_get_image_impl(producer_avformat self,
                         }
                     }
                 }
-
+            }
+            if (got_picture) {
                 set_image_size(self, width, height);
                 if ((image_size
                      = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
@@ -3526,6 +3753,11 @@ static int producer_get_image_impl(producer_avformat self,
             if (self->pkt.stream_index != self->video_index
                 && !(!self->video_seekable && self->pkt.stream_index == self->audio_index))
                 av_packet_unref(&self->pkt);
+        }
+        if (!got_picture && is_held_shown) {
+            // It may stay: a later request can still need it
+            av_frame_unref(self->video_frame);
+            av_frame_move_ref(self->video_frame, held_frame);
         }
     }
 
@@ -3990,8 +4222,7 @@ static int producer_get_image_ahead(producer_avformat self,
                    && !is_album_art(self) && !self->hwaccel.device_ctx
                    && decode_ahead_pays(self,
                                         *format,
-                                        requested_format == mlt_image_none ? self->yuv_colorspace
-                                                                           : key.dst_colorspace,
+                                        pick_colorspace(self, requested_format, key.dst_colorspace),
                                         requested_format == mlt_image_none ? self->full_range
                                                                            : key.dst_full_range);
         pthread_mutex_unlock(&self->video_mutex);
@@ -4192,7 +4423,7 @@ static int video_codec_init(producer_avformat self, int index, mlt_properties pr
         // Reset some image properties
         mlt_properties_set_int(properties, "width", codec_params->width);
         mlt_properties_set_int(properties, "height", codec_params->height);
-        get_aspect_ratio(properties, stream, codec_params);
+        get_aspect_ratio(properties, stream);
 
         AVRational frame_rate = guess_frame_rate(self, stream);
         self->video_time_base = stream->time_base;
@@ -4358,6 +4589,7 @@ static void producer_set_up_video(producer_avformat self, mlt_frame frame)
         double theta = self->autorotate
                            ? get_rotation(properties, self->video_format->streams[index])
                            : 0.0;
+        AVRational sar = stream_aspect_ratio(self->video_format->streams[index]);
         if (fabs(theta - 90.0) < 1.0 || fabs(theta - 270.0) < 1.0) {
             // Workaround 1088 encodings missing cropping info.
             if (self->video_codec->height == 1088 && dar == 16.0 / 9.0) {
@@ -4372,8 +4604,10 @@ static void producer_set_up_video(producer_avformat self, mlt_frame frame)
             mlt_properties_set_int(frame_properties, "height", self->video_codec->width);
             mlt_properties_set_int(properties, "meta.media.height", self->video_codec->width);
             mlt_properties_set_int(properties, "height", self->video_codec->width);
-            aspect_ratio = (force_aspect_ratio > 0.0) ? force_aspect_ratio : 1.0 / aspect_ratio;
+            // The pixels are rotated too
             mlt_properties_set_double(frame_properties, "aspect_ratio", 1.0 / aspect_ratio);
+            mlt_properties_set_int(properties, "meta.media.sample_aspect_num", sar.den);
+            mlt_properties_set_int(properties, "meta.media.sample_aspect_den", sar.num);
         } else {
             mlt_properties_set_int(frame_properties, "width", self->video_codec->width);
             mlt_properties_set_int(properties, "meta.media.width", self->video_codec->width);
@@ -4390,6 +4624,8 @@ static void producer_set_up_video(producer_avformat self, mlt_frame frame)
             }
             mlt_properties_set_double(frame_properties, "aspect_ratio", aspect_ratio);
             mlt_properties_set_double(properties, "meta.media.aspect_ratio", aspect_ratio);
+            mlt_properties_set_int(properties, "meta.media.sample_aspect_num", sar.num);
+            mlt_properties_set_int(properties, "meta.media.sample_aspect_den", sar.den);
         }
         mlt_properties_set_int(frame_properties, "colorspace", self->yuv_colorspace);
         mlt_properties_set_int(frame_properties, "color_trc", self->color_trc);
@@ -4446,8 +4682,11 @@ static int seek_audio(producer_avformat self, mlt_position position, double time
 
             // Clear the usage in the audio buffer
             int i = MAX_AUDIO_STREAMS + 1;
-            while (--i)
+            while (--i) {
                 self->audio_used[i - 1] = 0;
+                self->audio_started[i - 1] = 0;
+                self->audio_gap[i - 1] = 0;
+            }
         }
     }
     pthread_mutex_unlock(&self->packets_mutex);
@@ -4470,6 +4709,37 @@ static void planar_to_interleaved(
             dest += bytes_per_sample;
         }
     }
+}
+
+/** Put as much of the silence before a late packet into the audio buffer as the next needed samples take.
+*/
+
+static void fill_audio_gap(producer_avformat self, int index, int needed)
+{
+    AVCodecContext *codec_context = self->audio_codec[index];
+    int start = self->audio_gap_start[index];
+    int n = FFMIN(self->audio_gap[index], needed - start);
+
+    if (n <= 0)
+        return;
+#if HAVE_FFMPEG_CH_LAYOUT
+    int sample_size = codec_context->ch_layout.nb_channels * sample_bytes(codec_context);
+#else
+    int sample_size = codec_context->channels * sample_bytes(codec_context);
+#endif
+    int size = (self->audio_used[index] + n) * sample_size;
+    if (size > self->audio_buffer_size[index]) {
+        self->audio_buffer_size[index] = size;
+        self->audio_buffer[index] = mlt_pool_realloc(self->audio_buffer[index], size);
+    }
+    uint8_t *gap = self->audio_buffer[index] + start * sample_size;
+    memmove(gap + n * sample_size, gap, (self->audio_used[index] - start) * sample_size);
+    memset(gap,
+           pick_audio_format(codec_context->sample_fmt) == mlt_audio_u8 ? 0x80 : 0,
+           n * sample_size);
+    self->audio_used[index] += n;
+    self->audio_gap[index] -= n;
+    self->audio_gap_start[index] += n;
 }
 
 static int decode_audio(producer_avformat self,
@@ -4587,6 +4857,39 @@ static int decode_audio(producer_avformat self,
             }
         }
 
+    // The time of this packet relative to the picture
+    double timebase = av_q2d(context->streams[index]->time_base);
+    int64_t pkt_pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : 0;
+    if (self->first_pts != AV_NOPTS_VALUE && self->video_index != -1)
+        pkt_pts -= av_rescale_q(self->first_pts,
+                                context->streams[self->video_index]->time_base,
+                                context->streams[index]->time_base);
+    else if (self->video_index == -1 && context->start_time != AV_NOPTS_VALUE)
+        // Not first_pts: the first packet of MP3 and Opus begins with samples that are dropped
+        pkt_pts -= av_rescale_q(context->start_time,
+                                AV_TIME_BASE_Q,
+                                context->streams[index]->time_base);
+    else if (self->first_pts != AV_NOPTS_VALUE)
+        pkt_pts -= self->first_pts;
+    else if (context->start_time != AV_NOPTS_VALUE && self->video_index != -1)
+        pkt_pts -= av_rescale_q(context->start_time,
+                                AV_TIME_BASE_Q,
+                                context->streams[index]->time_base);
+
+    // WMAPro needs more tolerance for sync detection
+    int ahead_threshold = codec_context->codec_id == AV_CODEC_ID_WMAPRO ? 4 : 2;
+
+    // Samples from the time asked for to the first one of this packet
+    int64_t distance = llrint((timebase * pkt_pts - timecode) * codec_context->sample_rate)
+                       + missing;
+
+    // Do not ignore what comes after a gap in the sound
+    if (*ignore > audio_used_at_start && self->seekable && pkt->pts != AV_NOPTS_VALUE) {
+        int64_t gap = distance + *ignore - audio_used_at_start;
+        if (gap > ahead_threshold * codec_context->sample_rate / fps)
+            *ignore = FFMAX(*ignore - gap, audio_used_at_start);
+    }
+
     // Handle ignore
     if (*ignore > 0 && audio_used) {
         int n = FFMIN(audio_used, *ignore);
@@ -4600,27 +4903,13 @@ static int decode_audio(producer_avformat self,
 
     // If we're behind, ignore this packet
     // Skip this on non-seekable, audio-only inputs.
-    if (!discarded && pkt->pts >= 0 && (self->seekable || self->video_format) && *ignore == 0
-        && audio_used > samples / 2) {
-        double timebase = av_q2d(context->streams[index]->time_base);
-        int64_t pts_offset = lrint((double) (audio_used_at_start - missing) / timebase
+    int enough = pkt->pts >= 0 && audio_used > samples / 2;
+    int first = self->seekable && !self->audio_started[index] && pkt->pts != AV_NOPTS_VALUE;
+    if (!discarded && (enough || first) && (self->seekable || self->video_format) && *ignore == 0) {
+        int64_t buffered = audio_used_at_start - missing + self->audio_gap[index];
+        int64_t pts_offset = lrint((double) buffered / timebase
                                    / (double) codec_context->sample_rate);
-        int64_t pts = pkt->pts - pts_offset;
-        if (self->first_pts != AV_NOPTS_VALUE && self->video_index != -1)
-            pts -= av_rescale_q(self->first_pts,
-                                context->streams[self->video_index]->time_base,
-                                context->streams[index]->time_base);
-        else if (self->video_index == -1 && context->start_time != AV_NOPTS_VALUE)
-            // Not first_pts: the first packet of MP3 and Opus begins with samples that are dropped
-            pts -= av_rescale_q(context->start_time,
-                                AV_TIME_BASE_Q,
-                                context->streams[index]->time_base);
-        else if (self->first_pts != AV_NOPTS_VALUE)
-            pts -= self->first_pts;
-        else if (context->start_time != AV_NOPTS_VALUE && self->video_index != -1)
-            pts -= av_rescale_q(context->start_time,
-                                AV_TIME_BASE_Q,
-                                context->streams[index]->time_base);
+        int64_t pts = pkt_pts - pts_offset;
         int64_t int_position = llrint(timebase * pts * fps);
         int64_t req_position = llrint(timecode * fps);
         int64_t req_pts = floor(timecode / timebase);
@@ -4635,32 +4924,45 @@ static int decode_audio(producer_avformat self,
                       int_position);
 
         if (self->seekable || int_position > 0) {
-            int64_t ahead_threshold = 2;
-            if (codec_context->codec_id == AV_CODEC_ID_WMAPRO) {
-                // WMAPro needs more tolerance for sync detection
-                ahead_threshold = 4;
-            }
+            int sample_error_margin = ceil(timebase * codec_context->sample_rate);
+            // The first sound after a seek may start at any time. After it only a jump is a gap,
+            // because the timestamps of some files are not exact.
+            int64_t ahead = distance - audio_used_at_start - self->audio_gap[index];
+            int is_late = first && ahead_threshold == 2
+                              ? ahead > sample_error_margin
+                              : int_position > req_position + ahead_threshold;
 
-            if (req_pts > pts) {
+            if (req_pts > pts && enough) {
                 // We are behind, so skip some
-                int sample_error_margin = ceil(timebase * codec_context->sample_rate);
                 int sample_delta = lrint(timebase * (req_pts - pts) * codec_context->sample_rate);
                 if (sample_delta > sample_error_margin) {
                     *ignore = sample_delta;
                 }
-            } else if (self->audio_index != INT_MAX && int_position > req_position + ahead_threshold
-                       && !self->is_audio_synchronizing) {
-                // We are ahead, so seek backwards some more.
-                // Supply -1 as the position to defeat the checks needed by for the other
-                // call to seek_audio() at the beginning of producer_get_audio(). Otherwise,
-                // more often than not, req_position will equal audio_expected.
-                seek_audio(self, -1, timecode - 1.0);
-                self->is_audio_synchronizing = 1;
+            } else if (self->seekable && is_late && ahead > 0) {
+                if (first && timecode > 0.0 && self->audio_index != INT_MAX
+                    && !self->is_audio_synchronizing) {
+                    // We are ahead, so seek backwards some more.
+                    // Supply -1 as the position to defeat the checks needed by for the other
+                    // call to seek_audio() at the beginning of producer_get_audio(). Otherwise,
+                    // more often than not, req_position will equal audio_expected.
+                    self->audio_used[index] = audio_used;
+                    seek_audio(self, -1, timecode - 1.0);
+                    self->is_audio_synchronizing = 1;
+                    if (!self->audio_used[index]) {
+                        avcodec_flush_buffers(codec_context);
+                        return ret;
+                    }
+                }
+                // There is no sound before this packet: silence until it starts
+                if (!self->audio_gap[index])
+                    self->audio_gap_start[index] = FFMAX(audio_used_at_start, 0);
+                self->audio_gap[index] += ahead;
             }
+            self->audio_started[index] = 1;
         }
 
         // Cancel the find_first_pts() in seek_audio()
-        if (self->video_index == -1 && self->last_position == POSITION_INITIAL)
+        if (enough && self->video_index == -1 && self->last_position == POSITION_INITIAL)
             self->last_position = int_position;
     }
 
@@ -4708,14 +5010,15 @@ static int producer_get_audio(mlt_frame frame,
                 mlt_properties_pass_property(MLT_FRAME_PROPERTIES(frame),
                                              MLT_FRAME_PROPERTIES(original),
                                              "channel_layout");
+                mlt_properties_pass_property(MLT_FRAME_PROPERTIES(frame),
+                                             MLT_FRAME_PROPERTIES(original),
+                                             "avformat.audio_ahead");
                 // Store the audio on this frame so that later get_audio calls on it do not
                 // return silence. The cached frame, held above, owns the buffer.
                 if (*buffer) {
-                    mlt_frame_set_audio(frame,
-                                        *buffer,
-                                        *format,
-                                        mlt_audio_format_size(*format, *samples, *channels),
-                                        NULL);
+                    int size = 0;
+                    mlt_properties_get_data(MLT_FRAME_PROPERTIES(original), "audio", &size);
+                    mlt_frame_set_audio(frame, *buffer, *format, size, NULL);
                     mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "audio_samples", *samples);
                 }
                 goto done_get_audio;
@@ -4794,15 +5097,24 @@ static int producer_get_audio(mlt_frame frame,
         av_init_packet(&pkt);
 
         // Caller requested number samples based on requested sample rate.
-        if (self->audio_index != INT_MAX)
-            *samples = mlt_audio_calculate_frame_samples(fps,
-                                                         self->audio_codec[self->audio_index]
-                                                             ->sample_rate,
-                                                         position);
+        int samples_ahead = 0;
+        if (self->audio_index != INT_MAX) {
+            int sample_rate = self->audio_codec[self->audio_index]->sample_rate;
+            *samples = mlt_audio_calculate_frame_samples(fps, sample_rate, position);
+            // A resampler needs to see some samples of the next frame to finish this one
+            if (*frequency > 0 && sample_rate != *frequency)
+                samples_ahead = 32 * (1 + sample_rate / *frequency);
+        }
+        int needed = *samples + samples_ahead;
 
         while (ret >= 0 && !got_audio) {
+            for (index = self->audio_index == INT_MAX ? 0 : self->audio_index; index < index_max;
+                 index++)
+                if (self->audio_codec[index] && self->audio_gap[index] > 0)
+                    fill_audio_gap(self, index, needed);
+
             // Check if the buffer already contains the samples required
-            if (self->audio_index != INT_MAX && self->audio_used[self->audio_index] >= *samples
+            if (self->audio_index != INT_MAX && self->audio_used[self->audio_index] >= needed
                 && ignore[self->audio_index] == 0) {
                 got_audio = 1;
                 break;
@@ -4910,9 +5222,11 @@ static int producer_get_audio(mlt_frame frame,
                            mlt_audio_channel_layout_name(mlt_layout));
 
         // Allocate and set the frame's audio buffer
-        int size = mlt_audio_format_size(*format, *samples, *channels);
+        int size = mlt_audio_format_size(*format, needed, *channels);
         *buffer = mlt_pool_alloc(size);
         mlt_frame_set_audio(frame, *buffer, *format, size, mlt_pool_release);
+        // The samples of the next frame follow those of this one in the buffer
+        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "avformat.audio_ahead", samples_ahead);
 
         // Interleave tracks if audio_index=all
         if (self->audio_index == INT_MAX) {
@@ -4934,6 +5248,7 @@ static int producer_get_audio(mlt_frame frame,
             }
             for (index = 0; index < index_max; index++)
                 if (self->audio_codec[index] && self->audio_used[index] >= *samples) {
+                    self->audio_gap_start[index] -= *samples;
 #if HAVE_FFMPEG_CH_LAYOUT
                     int current_channels = self->audio_codec[index]->ch_layout.nb_channels;
 #else
@@ -4956,21 +5271,23 @@ static int producer_get_audio(mlt_frame frame,
             if (self->audio_used[index] > 0) {
                 uint8_t *src = self->audio_buffer[index];
                 // copy samples from audio_buffer
-                size = self->audio_used[index] < *samples ? self->audio_used[index] : *samples;
+                size = self->audio_used[index] < needed ? self->audio_used[index] : needed;
                 memcpy(*buffer, src, size * *channels * sizeof_sample);
                 // supply the remaining requested samples as silence
-                if (*samples > self->audio_used[index])
+                if (needed > self->audio_used[index])
                     memset((char *) (*buffer) + size * *channels * sizeof_sample,
                            silence,
-                           (*samples - self->audio_used[index]) * *channels * sizeof_sample);
+                           (needed - self->audio_used[index]) * *channels * sizeof_sample);
                 // reposition the samples within audio_buffer
+                size = FFMIN(size, *samples);
                 self->audio_used[index] -= size;
+                self->audio_gap_start[index] -= size;
                 memmove(src,
                         src + size * *channels * sizeof_sample,
                         self->audio_used[index] * *channels * sizeof_sample);
             } else {
                 // Otherwise fill with silence
-                memset(*buffer, silence, *samples * *channels * sizeof_sample);
+                memset(*buffer, silence, needed * *channels * sizeof_sample);
             }
         }
 
@@ -5380,6 +5697,7 @@ static void producer_avformat_close(producer_avformat self)
     // Cleanup av contexts
     av_packet_unref(&self->pkt);
     av_frame_free(&self->video_frame);
+    av_frame_free(&self->next_frame);
     av_frame_free(&self->audio_frame);
     av_buffer_unref(&self->hwaccel.device_ctx);
 

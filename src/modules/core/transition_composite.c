@@ -676,6 +676,15 @@ static uint16_t *get_luma(mlt_transition self, mlt_properties properties, int wi
                 } else {
                     luma_width = 0;
                     luma_height = 0;
+
+                    // Every frame tries again, once is enough to tell
+                    const char *failed = mlt_properties_get(properties, "_luma.failed");
+                    if (!failed || strcmp(failed, resource)) {
+                        mlt_log_error(MLT_TRANSITION_SERVICE(self),
+                                      "failed to load \"%s\"\n",
+                                      resource);
+                        mlt_properties_set(properties, "_luma.failed", resource);
+                    }
                 }
             }
         }

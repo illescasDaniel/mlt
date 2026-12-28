@@ -1,6 +1,6 @@
 /*
  * qimage_wrapper.h -- a QT/QImage based producer for MLT
- * Copyright (C) 2006-2021 Meltytech, LLC
+ * Copyright (C) 2006-2026 Meltytech, LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -64,6 +64,7 @@ extern int init_qimage(mlt_producer producer, const char *filename);
 extern int load_sequence_sprintf(producer_qimage self,
                                  mlt_properties properties,
                                  const char *filename);
+extern int is_existing_file(const char *filename);
 extern int load_folder(producer_qimage self, const char *filename);
 
 #ifdef __cplusplus
