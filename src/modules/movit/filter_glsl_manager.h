@@ -122,6 +122,15 @@ public:
     static void get_effect_third_input(mlt_service, mlt_frame, mlt_service *, mlt_frame *);
     static void set_effect_third_input(mlt_service, mlt_frame, mlt_service, mlt_frame);
 
+    /** mlt_frame_get_image() for an effect: asks for an image of movit, and returns an error, with \p format as it was, if
+     * nothing could make one of it, as without an OpenGL context. What the caller got then is not a service. */
+    static int get_movit_image(mlt_frame frame,
+                               uint8_t **image,
+                               mlt_image_format *format,
+                               int *width,
+                               int *height,
+                               int writable);
+
     int render_frame_texture(movit::EffectChain *, mlt_frame, int width, int height, uint8_t **image);
     int render_frame_rgba(movit::EffectChain *, mlt_frame, int width, int height, uint8_t **image);
     int render_frame_rgba64(movit::EffectChain *, mlt_frame, int width, int height, uint8_t **image);
@@ -131,6 +140,8 @@ public:
     /** The primaries that a picture is written with in a video with this profile, from what its frame says now. */
     static mlt_color_primaries get_output_primaries(mlt_profile, mlt_properties frame_properties);
     static void unlock_service(mlt_frame frame);
+    /** Is the video that is made HLG, and are SDR pictures read with its curve, too? */
+    static bool is_hlg_output(mlt_properties frame_properties);
 
 private:
     static void *get_frame_specific_data(mlt_service service,

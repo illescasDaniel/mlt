@@ -16,7 +16,11 @@ parameters:
   - identifier: rect
     title: Rectangle
     type: rect
-    description: Rectangle specifying the position of the top, left corner and size.
+    description: >
+      Rectangle specifying the position of the top, left corner and size, in
+      pixels of the profile or as percentages. A fifth number is the opacity, 0
+      to 1 (0% to 100%); without it, the image is opaque. If movit.opacity is used,
+      too, then both are multiplied. A width or height of 0 shows nothing.
     mutable: yes
     animation: yes
 
