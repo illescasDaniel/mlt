@@ -260,6 +260,7 @@ void MltInput::useFlatInput(MovitPixelFormat pix_fmt,
         ImageFormat image_format;
         image_format.color_space = color_space;
         image_format.gamma_curve = gamma_curve;
+        m_colors = std::to_string(color_space) + "," + std::to_string(gamma_curve);
         m_gl_type = m_format == mlt_image_rgba64 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
         if (mlt_still_upload_once())
             input = new StillFlatInput(image_format, pix_fmt, m_gl_type, width, height);
@@ -282,6 +283,10 @@ void MltInput::useYCbCrInput(const ImageFormat &image_format,
     if (!input) {
         m_width = width;
         m_height = height;
+        m_colors = std::to_string(image_format.color_space) + ","
+                   + std::to_string(image_format.gamma_curve) + ","
+                   + std::to_string(ycbcr_format.luma_coefficients)
+                   + (ycbcr_format.full_range ? ",full" : "");
         input = new YCbCrInput(image_format,
                                ycbcr_format,
                                width,

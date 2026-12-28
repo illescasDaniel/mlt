@@ -80,13 +80,6 @@ static GammaCurve getFrameGamma(mlt_color_trc color_trc)
     }
 }
 
-// Is the video that is made HLG?
-static bool is_hlg_output(mlt_properties properties)
-{
-    return mlt_image_color_trc_id(mlt_properties_get(properties, "consumer.color_trc"))
-           == mlt_color_trc_arib_std_b67;
-}
-
 // The curve that takes a picture to linear light. A picture that has not the kind of curve of the video (SDR in HLG, or HLG
 // in SDR) is read with the curve of the video: it keeps its values, as there is no tone mapping here. Read with its own,
 // the greys of an SDR picture would be far too bright in an HLG video.
@@ -98,7 +91,7 @@ static GammaCurve getInputGamma(mlt_properties properties, GammaCurve gamma)
         || mlt_image_color_trc_id(mlt_properties_get(properties, "consumer.color_trc"))
                == mlt_color_trc_linear)
         return gamma;
-    if (is_hlg_output(properties))
+    if (GlslManager::is_hlg_output(properties))
         return GAMMA_HLG;
     if (gamma == GAMMA_HLG)
         return GAMMA_REC_709;
@@ -247,11 +240,13 @@ static void build_fingerprint(mlt_service service, mlt_frame frame, std::string 
         // The producer may change the image size or format on the fly, e.g. when
         // hardware decoding starts scaling to the preview size. The chain's MltInput
         // keeps the size it was created with, so the chain must be rebuilt then.
+        // The same goes for its colors: with a filter on a track, the producer is
+        // the same for all clips, and the next one can have another matrix or range.
         MltInput *input = producer ? GlslManager::get_input(producer, frame) : nullptr;
         if (input) {
-            fingerprint->append("[" + std::to_string(input->get_width()) + "x"
-                                + std::to_string(input->get_height()) + ":"
-                                + std::to_string(input->get_format()) + "]");
+            fingerprint->append(
+                "[" + std::to_string(input->get_width()) + "x" + std::to_string(input->get_height())
+                + ":" + std::to_string(input->get_format()) + ":" + input->get_colors() + "]");
         }
         return;
     }
@@ -370,6 +365,30 @@ static void dispose_movit_effects(mlt_service service, mlt_frame frame)
     }
 }
 
+// How the chain writes its output, which it keeps like its inputs. What it is not told is left out:
+// an image and a texture with the same colors can come from the same chain.
+static std::string output_fingerprint(mlt_properties properties, mlt_image_format format)
+{
+    ImageFormat output_format = {};
+    YCbCrFormat ycbcr_format = {};
+    const bool ycbcr = format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10;
+    if (ycbcr)
+        get_format_from_properties(properties, &output_format, &ycbcr_format);
+    else
+        output_format.color_space = format == mlt_image_opengl_texture
+                                        ? COLORSPACE_sRGB
+                                        : get_rgb_primaries(properties);
+    std::string result = (ycbcr ? "ycbcr" : format == mlt_image_rgba64 ? "rgba64" : "rgba");
+    result += "," + std::to_string(output_format.color_space) + ","
+              + std::to_string(getOutputGamma(properties));
+    if (ycbcr) {
+        result += "," + std::to_string(ycbcr_format.luma_coefficients);
+        if (mlt_image_full_range(mlt_properties_get(properties, "consumer.color_range")))
+            result += ",full";
+    }
+    return result;
+}
+
 static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_image_format format)
 {
     GlslChain *chain = GlslManager::get_chain(leaf_service);
@@ -377,6 +396,8 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
 
     std::string new_fingerprint;
     build_fingerprint(leaf_service, frame, &new_fingerprint);
+    set_output_colors(properties, mlt_service_profile(leaf_service), format);
+    new_fingerprint += output_fingerprint(properties, format);
 
     // Build the chain if needed.
     if (!chain || new_fingerprint != chain->fingerprint) {
@@ -397,7 +418,6 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
         chain->effect_chain->add_effect(new Mlt::VerticalFlip);
 
         ImageFormat output_format;
-        set_output_colors(properties, profile, format);
         if (format == mlt_image_yuv444p10 || format == mlt_image_yuv420p10) {
             YCbCrFormat ycbcr_format = {};
             get_format_from_properties(properties, &output_format, &ycbcr_format);
@@ -438,7 +458,6 @@ static void finalize_movit_chain(mlt_service leaf_service, mlt_frame frame, mlt_
         // Delete all the created Effect instances to avoid memory leaks.
         dispose_movit_effects(leaf_service, frame);
 
-        set_output_colors(properties, mlt_service_profile(leaf_service), format);
         getOutputGamma(properties);
         mlt_properties_set_int(properties,
                                "full_range",

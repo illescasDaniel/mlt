@@ -24,6 +24,7 @@
 
 #include <effect_chain.h>
 #include <flat_input.h>
+#include <string>
 #include <ycbcr_input.h>
 
 class MltInput
@@ -54,6 +55,8 @@ public:
     mlt_image_format get_format() const { return m_format; }
     unsigned get_width() const { return m_width; }
     unsigned get_height() const { return m_height; }
+    // How the pixels are read: primaries and curve, and matrix and range of Y'CbCr. An input keeps what it was made with.
+    const std::string &get_colors() const { return m_colors; }
 
 private:
     bool attach_still(const unsigned char *data, int64_t still_tag);
@@ -64,6 +67,7 @@ private:
     mlt_image_format m_format;
     GLenum m_gl_type;
     unsigned m_width, m_height;
+    std::string m_colors;
     // Note: Owned by the EffectChain, so should not be deleted by us.
     movit::Input *input;
     bool isRGB;
