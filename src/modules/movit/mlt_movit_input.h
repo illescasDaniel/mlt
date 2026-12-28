@@ -32,7 +32,12 @@ public:
     MltInput(mlt_image_format format);
     ~MltInput();
 
-    void useFlatInput(movit::MovitPixelFormat pix_fmt, unsigned width, unsigned height);
+    void useFlatInput(movit::MovitPixelFormat pix_fmt,
+                      unsigned width,
+                      unsigned height,
+                      movit::Colorspace color_space = movit::COLORSPACE_sRGB,
+                      movit::GammaCurve gamma_curve
+                      = movit::GAMMA_REC_709); // GAMMA_sRGB causes a color level problem
     void useYCbCrInput(const movit::ImageFormat &image_format,
                        const movit::YCbCrFormat &ycbcr_format,
                        unsigned width,

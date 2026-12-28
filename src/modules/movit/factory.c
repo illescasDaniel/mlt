@@ -61,6 +61,10 @@ extern mlt_filter filter_lift_gamma_gain_init(mlt_profile profile,
                                               mlt_service_type type,
                                               const char *id,
                                               char *arg);
+extern mlt_filter filter_movit_lut3d_init(mlt_profile profile,
+                                          mlt_service_type type,
+                                          const char *id,
+                                          char *arg);
 extern mlt_filter filter_movit_mirror_init(mlt_profile profile,
                                            mlt_service_type type,
                                            const char *id,
@@ -135,6 +139,7 @@ MLTMOVIT_EXPORT MLT_REPOSITORY
     MLT_REGISTER(mlt_service_filter_type, "movit.flip", filter_movit_flip_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.glow", filter_movit_glow_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.lift_gamma_gain", filter_lift_gamma_gain_init);
+    MLT_REGISTER(mlt_service_filter_type, "movit.lut3d", filter_movit_lut3d_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.mirror", filter_movit_mirror_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.opacity", filter_movit_opacity_init);
     MLT_REGISTER(mlt_service_filter_type, "movit.overlay_mode", filter_movit_overlay_mode_init);
@@ -174,6 +179,10 @@ MLTMOVIT_EXPORT MLT_REPOSITORY
                           "movit.lift_gamma_gain",
                           metadata,
                           "filter_movit_lift_gamma_gain.yml");
+    MLT_REGISTER_METADATA(mlt_service_filter_type,
+                          "movit.lut3d",
+                          metadata,
+                          "filter_movit_lut3d.yml");
     MLT_REGISTER_METADATA(mlt_service_filter_type,
                           "movit.mirror",
                           metadata,

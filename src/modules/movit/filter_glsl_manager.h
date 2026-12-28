@@ -127,6 +127,9 @@ public:
     int render_frame_rgba64(movit::EffectChain *, mlt_frame, int width, int height, uint8_t **image);
     int render_frame_ycbcr(movit::EffectChain *, mlt_frame, int width, int height, uint8_t **image);
     static void lock_service(mlt_frame frame);
+
+    /** The primaries that a picture is written with in a video with this profile, from what its frame says now. */
+    static mlt_color_primaries get_output_primaries(mlt_profile, mlt_properties frame_properties);
     static void unlock_service(mlt_frame frame);
 
 private:

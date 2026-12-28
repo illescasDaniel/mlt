@@ -242,7 +242,11 @@ void MltInput::detach_still()
     }
 }
 
-void MltInput::useFlatInput(MovitPixelFormat pix_fmt, unsigned width, unsigned height)
+void MltInput::useFlatInput(MovitPixelFormat pix_fmt,
+                            unsigned width,
+                            unsigned height,
+                            Colorspace color_space,
+                            GammaCurve gamma_curve)
 {
     // In case someone didn't think properly and passed -1 to an unsigned
     if (int(width) < 1 || int(height) < 1) {
@@ -254,8 +258,8 @@ void MltInput::useFlatInput(MovitPixelFormat pix_fmt, unsigned width, unsigned h
         m_width = width;
         m_height = height;
         ImageFormat image_format;
-        image_format.color_space = COLORSPACE_sRGB;
-        image_format.gamma_curve = GAMMA_REC_709; // GAMMA_sRGB causes a color level problem
+        image_format.color_space = color_space;
+        image_format.gamma_curve = gamma_curve;
         m_gl_type = m_format == mlt_image_rgba64 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
         if (mlt_still_upload_once())
             input = new StillFlatInput(image_format, pix_fmt, m_gl_type, width, height);
