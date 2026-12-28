@@ -455,10 +455,16 @@ void report_progress(
     }
 }
 
+// A filter or transition of movit had no OpenGL, so there are pictures missing.
+static int is_opengl_missing()
+{
+    return mlt_properties_get_int(mlt_global_properties(), "movit.missing_opengl");
+}
+
 // on_fatal_error() marks the consumer, everything else the producer.
 static int is_done(mlt_producer producer, mlt_consumer consumer)
 {
-    return mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(producer), "done")
+    return is_opengl_missing() || mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(producer), "done")
            || mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error")
            || mlt_consumer_is_stopped(consumer);
 }
@@ -1190,6 +1196,11 @@ int main(int argc, char **argv)
     } else if (argc == 1) {
         show_usage(argv[0]);
     } else {
+        error = EXIT_FAILURE;
+    }
+
+    if (is_opengl_missing()) {
+        fprintf(stderr, "The filters and transitions of movit need OpenGL: use -consumer qglsl.\n");
         error = EXIT_FAILURE;
     }
 

@@ -2376,6 +2376,16 @@ static int encode_video(encode_ctx_t *enc_ctx,
         }
     } else if (avframe) {
         mlt_events_fire(properties, "consumer-frame-show", mlt_event_data_from_frame(frame));
+    } else {
+        // Dropped with real_time above 0: show the last picture again. One that would have to be
+        // uploaded to the graphics card once more leaves a gap instead.
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->pix_fmt);
+        if (enc_ctx->cuda || (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))) {
+            enc_ctx->frame_count++;
+            enc_ctx->video_pts = (double) enc_ctx->frame_count * av_q2d(c->time_base);
+            return 0;
+        }
+        avframe = converted_avframe;
     }
 
 #ifdef AVFMT_RAWPICTURE
@@ -2572,8 +2582,16 @@ static void *consumer_thread(void *arg)
     int header_written = 0;
 
     // Check for user selected format first
-    if (format != NULL)
+    int is_unknown = 0;
+    if (format != NULL) {
         fmt = av_guess_format(format, NULL, NULL);
+        if (!fmt) {
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no format \"%s\"; f=list lists the known ones\n",
+                          format);
+            is_unknown = 1;
+        }
+    }
 
     // Otherwise check on the filename
     if (fmt == NULL && filename != NULL)
@@ -2610,9 +2628,10 @@ static void *consumer_thread(void *arg)
             }
         } else {
             enc_ctx->audio_codec_id = AV_CODEC_ID_NONE;
-            mlt_log_warning(MLT_CONSUMER_SERVICE(consumer),
-                            "audio codec %s unrecognised - ignoring\n",
-                            acodec);
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no audio encoder \"%s\"; acodec=list lists the known ones\n",
+                          acodec);
+            is_unknown = 1;
         }
     } else {
         audio_codec = avcodec_find_encoder(enc_ctx->audio_codec_id);
@@ -2627,9 +2646,10 @@ static void *consumer_thread(void *arg)
             enc_ctx->video_codec_id = video_codec->id;
         } else {
             enc_ctx->video_codec_id = AV_CODEC_ID_NONE;
-            mlt_log_warning(MLT_CONSUMER_SERVICE(consumer),
-                            "video codec %s unrecognised - ignoring\n",
-                            vcodec);
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no video encoder \"%s\"; vcodec=list lists the known ones\n",
+                          vcodec);
+            is_unknown = 1;
         }
     } else {
         video_codec = avcodec_find_encoder(enc_ctx->video_codec_id);
@@ -2651,6 +2671,11 @@ static void *consumer_thread(void *arg)
             }
             free(key);
         }
+    }
+
+    if (is_unknown) {
+        mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+        goto on_fatal_error;
     }
 
     // Refuse what can not be encoded before the streams are made of it

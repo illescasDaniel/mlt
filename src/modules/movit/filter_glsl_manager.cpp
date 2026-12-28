@@ -505,8 +505,13 @@ int GlslManager::get_movit_image(mlt_frame frame,
     const mlt_image_format requested_format = *format;
     *format = mlt_image_movit;
     int error = mlt_frame_get_image(frame, image, format, width, height, writable);
-    if (!error && *format != mlt_image_movit)
+    if (!error && *format != mlt_image_movit) {
+        // The consumer gets a white picture. Without OpenGL it is so for every frame, and melt stops.
+        GlslManager *glsl = get_instance();
+        if (!glsl || !glsl->get_int("glsl_supported"))
+            mlt_properties_set_int(mlt_global_properties(), "movit.missing_opengl", 1);
         error = 1;
+    }
     if (error)
         *format = requested_format;
     return error;
