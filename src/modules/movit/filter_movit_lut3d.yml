@@ -1,0 +1,36 @@
+schema_version: 7.2
+type: filter
+identifier: movit.lut3d
+title: 3D Colour Table (GLSL)
+version: 1
+copyright: Daniel Illescas Romero
+license: GPLv2
+language: en
+tags:
+  - Video
+description: Apply a 3D colour table from a .cube file, on the GPU.
+notes: >
+  The table gets the video signal of the video that is made: R'G'B' with the curve and the primaries of the profile, such
+  as Rec. 709, or BT.2020 with HLG. If the file can't be read, the picture stays as it is. It is read with tetrahedral interpolation, as the lut3d filter of FFmpeg does. Tables
+  with one dimension (LUT_1D_SIZE) are not supported.
+image_formats:
+  - glsl
+parameters:
+  - identifier: resource
+    argument: yes
+    title: File
+    description: A .cube file with LUT_3D_SIZE 2 to 129.
+    type: string
+    required: yes
+    mutable: yes
+    widget: fileopen
+
+  - identifier: strength
+    title: Strength
+    description: 0 changes nothing, 1 is the table as it is.
+    type: float
+    minimum: 0
+    maximum: 1
+    default: 1
+    mutable: yes
+    animation: yes

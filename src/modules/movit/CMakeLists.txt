@@ -9,6 +9,7 @@ add_library(mltmovit MODULE
   filter_movit_flip.cpp
   filter_movit_glow.cpp
   filter_movit_lift_gamma_gain.cpp
+  filter_movit_lut3d.cpp
   filter_movit_mirror.cpp
   filter_movit_opacity.cpp
   filter_movit_overlay_mode.cpp
@@ -73,6 +74,7 @@ install(FILES
   filter_movit_flip.yml
   filter_movit_glow.yml
   filter_movit_lift_gamma_gain.yml
+  filter_movit_lut3d.yml
   filter_movit_mirror.yml
   filter_movit_opacity.yml
   filter_movit_overlay_mode.yml
