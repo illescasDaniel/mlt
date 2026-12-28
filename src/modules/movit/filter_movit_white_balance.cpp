@@ -63,8 +63,9 @@ static int get_image(mlt_frame frame,
                               "_movit.parms.float.output_color_temperature",
                               output_color_temperature);
     GlslManager::get_instance()->unlock_service(frame);
-    *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
+    int error = GlslManager::get_movit_image(frame, image, format, width, height, writable);
+    if (error)
+        return error;
 
     if (*width < 1 || *height < 1) {
         mlt_log_error(MLT_FILTER_SERVICE(filter),

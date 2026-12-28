@@ -82,6 +82,11 @@ static int get_image(mlt_frame frame,
         //		mlt_properties_set_int( MLT_PRODUCER_PROPERTIES(producer), "_movit image_format", *format );
         error = mlt_frame_convert_image(frame, image, format, mlt_image_movit);
     }
+    if (*format != mlt_image_movit) {
+        // Nothing can convert it, as without an OpenGL context.
+        *format = requested_format;
+        return 1;
+    }
     if (!error) {
         double left = mlt_properties_get_double(properties, "crop.left");
         double right = mlt_properties_get_double(properties, "crop.right");

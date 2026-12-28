@@ -78,9 +78,12 @@ static int get_image(mlt_frame frame,
     GlslManager::get_instance()->unlock_service(frame);
 
     // Get the image as requested
-    if (*format != mlt_image_none)
-        *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, &iwidth, &iheight, writable);
+    int error;
+    if (*format == mlt_image_none)
+        error = mlt_frame_get_image(frame, image, format, &iwidth, &iheight, writable);
+    else if ((error
+              = GlslManager::get_movit_image(frame, image, format, &iwidth, &iheight, writable)))
+        return error;
 
     if (*width < 1 || *height < 1 || iwidth < 1 || iheight < 1 || owidth < 1 || oheight < 1) {
         mlt_log_error(MLT_FILTER_SERVICE(filter),

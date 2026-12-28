@@ -315,8 +315,9 @@ static int get_image(mlt_frame frame,
     mlt_filter filter = (mlt_filter) mlt_frame_pop_service(frame);
     mlt_properties properties = MLT_FILTER_PROPERTIES(filter);
 
-    *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
+    int error = GlslManager::get_movit_image(frame, image, format, width, height, writable);
+    if (error)
+        return error;
     if (*width < 1 || *height < 1) {
         mlt_log_error(MLT_FILTER_SERVICE(filter),
                       "Invalid size for get_image: %dx%d",
@@ -324,8 +325,6 @@ static int get_image(mlt_frame frame,
                       *height);
         return error;
     }
-    if (error)
-        return error;
 
     GlslManager::get_instance()->lock_service(frame);
     private_data *self = (private_data *) filter->child;

@@ -36,8 +36,9 @@ static int get_image(mlt_frame frame,
 {
     mlt_filter filter = (mlt_filter) mlt_frame_pop_service(frame);
 
-    *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
+    int error = GlslManager::get_movit_image(frame, image, format, width, height, writable);
+    if (error)
+        return error;
 
     if (*width < 1 || *height < 1) {
         mlt_log_error(MLT_FILTER_SERVICE(filter),
