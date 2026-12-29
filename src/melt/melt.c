@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _MSC_VER
 #ifndef STDIN_FILENO
@@ -46,6 +47,13 @@
 
 static mlt_producer melt = NULL;
 static volatile sig_atomic_t stop_signum = 0;
+
+// Whether this is name=value. A file with that very name is a file.
+static int is_property(const char *arg)
+{
+    struct stat info;
+    return strchr(arg, '=') && (mlt_stat(arg, &info) != 0 || !S_ISREG(info.st_mode));
+}
 
 static void stop_handler(int signum)
 {
@@ -281,6 +289,10 @@ static mlt_consumer create_consumer(mlt_profile profile, char *id)
     if (consumer != NULL) {
         mlt_properties properties = MLT_CONSUMER_PROPERTIES(consumer);
         mlt_properties_set_data(properties, "transport_callback", transport_action, 0, NULL, NULL);
+    } else {
+        fprintf(stderr,
+                "Failed to load the consumer \"%s\"; -query consumers lists the known ones.\n",
+                myid ? myid : mlt_environment("MLT_CONSUMER"));
     }
     free(myid);
     return consumer;
@@ -328,6 +340,8 @@ static int load_consumer(mlt_consumer *consumer, mlt_profile profile, int argc, 
         if (*consumer)
             mlt_consumer_close(*consumer);
         *consumer = create_consumer(profile, (qglsl ? "qglsl" : "multi"));
+        if (!*consumer)
+            return EXIT_FAILURE;
         mlt_properties properties = MLT_CONSUMER_PROPERTIES(*consumer);
         for (i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "-consumer") && argv[i + 1]) {
@@ -350,7 +364,7 @@ static int load_consumer(mlt_consumer *consumer, mlt_profile profile, int argc, 
                 } else {
                     mlt_properties_set(new_props, "mlt_service", argv[++i]);
                 }
-                while (argv[i + 1] && strchr(argv[i + 1], '='))
+                while (argv[i + 1] && is_property(argv[i + 1]))
                     mlt_properties_parse(new_props, argv[++i]);
             }
         }
@@ -360,11 +374,11 @@ static int load_consumer(mlt_consumer *consumer, mlt_profile profile, int argc, 
                 if (*consumer)
                     mlt_consumer_close(*consumer);
                 *consumer = create_consumer(profile, argv[++i]);
-                if (*consumer) {
-                    mlt_properties properties = MLT_CONSUMER_PROPERTIES(*consumer);
-                    while (argv[i + 1] != NULL && strchr(argv[i + 1], '='))
-                        mlt_properties_parse(properties, argv[++i]);
-                }
+                if (!*consumer)
+                    return EXIT_FAILURE;
+                mlt_properties properties = MLT_CONSUMER_PROPERTIES(*consumer);
+                while (argv[i + 1] != NULL && is_property(argv[i + 1]))
+                    mlt_properties_parse(properties, argv[++i]);
             }
         }
     }
@@ -441,17 +455,22 @@ void report_progress(
     }
 }
 
+// A filter or transition of movit had no OpenGL, so there are pictures missing.
+static int is_opengl_missing()
+{
+    return mlt_properties_get_int(mlt_global_properties(), "movit.missing_opengl");
+}
+
 // on_fatal_error() marks the consumer, everything else the producer.
 static int is_done(mlt_producer producer, mlt_consumer consumer)
 {
-    return mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(producer), "done")
+    return is_opengl_missing() || mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(producer), "done")
            || mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error")
            || mlt_consumer_is_stopped(consumer);
 }
 
 static void transport(mlt_producer producer, mlt_consumer consumer)
 {
-    mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
     int silent = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "silent");
     int progress = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "progress");
     int is_getc = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_getc");
@@ -736,6 +755,18 @@ static void query_vcodecs()
     }
 }
 
+// Asked to list its formats or codecs, the avformat consumer prints them and does not start.
+static int is_list_request(mlt_properties properties)
+{
+    const char *names[] = {"f", "acodec", "vcodec"};
+    for (int i = 0; i < 3; i++) {
+        const char *value = mlt_properties_get(properties, names[i]);
+        if (value && !strcmp(value, "list"))
+            return 1;
+    }
+    return 0;
+}
+
 static void on_fatal_error(mlt_properties owner, mlt_consumer consumer)
 {
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "done", 1);
@@ -819,8 +850,21 @@ int main(int argc, char **argv)
                 repo = setup_factory(repo_path, is_setlocale);
 
             const char *pname = argv[++i];
-            if (pname && pname[0] != '-')
+            if (pname && pname[0] != '-') {
                 profile = mlt_profile_init(pname);
+                // The default profile stands in for one that does not exist
+                const char *loaded = mlt_environment("MLT_PROFILE");
+                char *path = strdup(pname);
+                int is_loaded = loaded && !strcmp(loaded, basename(path));
+                free(path);
+                if (!is_loaded) {
+                    fprintf(stderr,
+                            "Failed to load the profile \"%s\"; -query profiles lists the known "
+                            "ones.\n",
+                            pname);
+                    return EXIT_FAILURE;
+                }
+            }
         } else if (!strcmp(argv[i], "-progress")) {
             is_progress = 1;
         } else if (!strcmp(argv[i], "-progress2")) {
@@ -976,7 +1020,7 @@ int main(int argc, char **argv)
     backup_profile = mlt_profile_clone(profile);
 
     if (load_consumer(&consumer, profile, argc, argv) != EXIT_SUCCESS)
-        return error;
+        return EXIT_FAILURE;
 
     // The XML consumer serializes the graph and should not instantiate Qt filters here.
     // Other paths keep the main-thread Qt preflight for filters used during rendering.
@@ -984,9 +1028,10 @@ int main(int argc, char **argv)
         mlt_filter_close(mlt_factory_filter(profile, "qtcrop", NULL));
 
     // If the consumer changed the profile, then it is explicit.
+    // Its width and height alone only scale the picture: the rest, such as the frame rate, still
+    // comes from the project.
     if (backup_profile && !profile->is_explicit
-        && (profile->width != backup_profile->width || profile->height != backup_profile->height
-            || profile->sample_aspect_num != backup_profile->sample_aspect_num
+        && (profile->sample_aspect_num != backup_profile->sample_aspect_num
             || profile->sample_aspect_den != backup_profile->sample_aspect_den
             || profile->frame_rate_den != backup_profile->frame_rate_den
             || profile->frame_rate_num != backup_profile->frame_rate_num
@@ -996,6 +1041,10 @@ int main(int argc, char **argv)
     // Get melt producer
     if (argc > 1)
         melt = mlt_factory_producer(profile, "melt", &argv[1]);
+
+    // It has named what it does not know
+    if (melt && mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(melt), "_melt_error"))
+        return EXIT_FAILURE;
 
     if (melt) {
         // Generate an automatic profile if needed.
@@ -1021,7 +1070,8 @@ int main(int argc, char **argv)
 
         // Reload the consumer with the fully qualified profile.
         // The producer or auto-profile could have changed the profile.
-        load_consumer(&consumer, profile, argc, argv);
+        if (load_consumer(&consumer, profile, argc, argv) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
 
         // See if producer has consumer already attached
         if (!store && !consumer) {
@@ -1041,6 +1091,8 @@ int main(int argc, char **argv)
         // If we have no consumer, default to sdl
         if (store == NULL && consumer == NULL)
             consumer = create_consumer(profile, NULL);
+        if (store == NULL && consumer == NULL)
+            return EXIT_FAILURE;
     }
 
     // Set transport properties on consumer and produder
@@ -1117,6 +1169,7 @@ int main(int argc, char **argv)
                               consumer,
                               "consumer-fatal-error",
                               (mlt_listener) on_fatal_error);
+            int is_list = is_list_request(properties);
             if (mlt_consumer_start(consumer) == 0) {
                 // Try to exit gracefully upon these signals
                 signal(SIGINT, stop_handler);
@@ -1131,6 +1184,9 @@ int main(int argc, char **argv)
 
                 // Stop the consumer
                 mlt_consumer_stop(consumer);
+            } else if (!is_list) {
+                fprintf(stderr, "Failed to start the consumer.\n");
+                error = EXIT_FAILURE;
             }
         } else if (store != NULL && store != stdout && name != NULL) {
             fprintf(stderr, "Project saved as %s.\n", name);
@@ -1142,9 +1198,15 @@ int main(int argc, char **argv)
         error = EXIT_FAILURE;
     }
 
+    if (is_opengl_missing()) {
+        fprintf(stderr, "The filters and transitions of movit need OpenGL: use -consumer qglsl.\n");
+        error = EXIT_FAILURE;
+    }
+
     // Disconnect producer from consumer to prevent ref cycles from closing services
-    if (consumer && !error) {
-        error = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error");
+    if (consumer) {
+        if (!error)
+            error = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_error");
         mlt_consumer_connect(consumer, NULL);
     }
 

@@ -409,9 +409,12 @@ private Q_SLOTS:
     {
         QTest::addColumn<QString>("file");
         QTest::addColumn<QString>("vcodec");
-        QTest::newRow("intra") << "hold.mov" << "mjpeg";
-        QTest::newRow("inter") << "hold.mkv" << "mpeg2video";
-        QTest::newRow("transport stream") << "hold.ts" << "mpeg2video";
+        QTest::newRow("intra") << "hold.mov"
+                               << "mjpeg";
+        QTest::newRow("inter") << "hold.mkv"
+                               << "mpeg2video";
+        QTest::newRow("transport stream") << "hold.ts"
+                                          << "mpeg2video";
     }
 
     void HoldStartsPastLastFrame()

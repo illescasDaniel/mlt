@@ -76,8 +76,9 @@ static int get_image(mlt_frame frame,
                               "_movit.parms.vec3.gain[2]",
                               mlt_properties_anim_get_double(properties, "gain_b", position, length));
     GlslManager::get_instance()->unlock_service(frame);
-    *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
+    int error = GlslManager::get_movit_image(frame, image, format, width, height, writable);
+    if (error)
+        return error;
 
     if (*width < 1 || *height < 1) {
         mlt_log_error(MLT_FILTER_SERVICE(filter),

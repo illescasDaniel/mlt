@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string>
 #include <util.h>
+#include <version.h>
 
 extern "C" {
 #include <framework/mlt_factory.h>
@@ -124,8 +125,8 @@ glsl_texture GlslManager::get_texture(int width, int height, GLint internal_form
     lock();
     for (int i = 0; i < texture_list.count(); ++i) {
         glsl_texture tex = (glsl_texture) texture_list.peek(i);
-        if (!__atomic_load_n(&tex->used, __ATOMIC_ACQUIRE) && (tex->width == width) && (tex->height == height)
-            && (tex->internal_format == internal_format)) {
+        if (!__atomic_load_n(&tex->used, __ATOMIC_ACQUIRE) && (tex->width == width)
+            && (tex->height == height) && (tex->internal_format == internal_format)) {
             glBindTexture(GL_TEXTURE_2D, tex->texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -494,6 +495,28 @@ void GlslManager::set_effect_third_input(mlt_service service,
                             NULL);
 }
 
+int GlslManager::get_movit_image(mlt_frame frame,
+                                 uint8_t **image,
+                                 mlt_image_format *format,
+                                 int *width,
+                                 int *height,
+                                 int writable)
+{
+    const mlt_image_format requested_format = *format;
+    *format = mlt_image_movit;
+    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
+    if (!error && *format != mlt_image_movit) {
+        // The consumer gets a white picture. Without OpenGL it is so for every frame, and melt stops.
+        GlslManager *glsl = get_instance();
+        if (!glsl || !glsl->get_int("glsl_supported"))
+            mlt_properties_set_int(mlt_global_properties(), "movit.missing_opengl", 1);
+        error = 1;
+    }
+    if (error)
+        *format = requested_format;
+    return error;
+}
+
 int GlslManager::render_frame_texture(
     EffectChain *chain, mlt_frame frame, int width, int height, uint8_t **image)
 {
@@ -804,6 +827,16 @@ mlt_color_primaries GlslManager::get_output_primaries(mlt_profile profile, mlt_p
     // BT.2020 is far from the others: a video is never written with it because a clip has it, or without it because a clip
     // has not. The small difference between BT.601 and Rec. 709 is left to the frame.
     return own == mlt_color_pri_bt2020 || wanted == mlt_color_pri_bt2020 ? wanted : own;
+}
+
+bool GlslManager::is_hlg_output(mlt_properties properties)
+{
+#if MOVIT_VERSION >= 1037
+    return mlt_image_color_trc_id(mlt_properties_get(properties, "consumer.color_trc"))
+           == mlt_color_trc_arib_std_b67;
+#else
+    return false;
+#endif
 }
 
 void GlslManager::lock_service(mlt_frame frame)

@@ -1,6 +1,6 @@
 /*
  * common.c
- * Copyright (C) 2023 Meltytech, LLC
+ * Copyright (C) 2023-2026 Meltytech, LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,6 +20,8 @@
 #include "common.h"
 #include "deinterlace.h"
 #include "yadif.h"
+
+#include <string.h>
 
 static yadif_filter *init_yadif(int width, int height)
 {
@@ -50,6 +52,11 @@ static yadif_filter *init_yadif(int width, int height)
     yadif->ydest = (unsigned char *) mlt_pool_alloc(yadif->yheight * yadif->ypitch);
     yadif->udest = (unsigned char *) mlt_pool_alloc(yadif->yheight * yadif->uvpitch);
     yadif->vdest = (unsigned char *) mlt_pool_alloc(yadif->yheight * yadif->uvpitch);
+
+    // The filter also reads a few pixels beyond both ends of a row, which are only padding
+    memset(yadif->ysrc, 0, yadif->yheight * yadif->ypitch);
+    memset(yadif->usrc, 0, yadif->yheight * yadif->uvpitch);
+    memset(yadif->vsrc, 0, yadif->yheight * yadif->uvpitch);
 
     return yadif;
 }

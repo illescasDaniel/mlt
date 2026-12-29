@@ -1,6 +1,6 @@
 /*
  * common.h
- * Copyright (C) 2018-2025 Meltytech, LLC
+ * Copyright (C) 2018-2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -160,6 +160,8 @@ int64_t mlt_to_av_channel_layout(mlt_channel_layout layout)
 mlt_channel_layout av_channel_layout_to_mlt(AVChannelLayout *layout)
 {
     if (layout->order != AV_CHANNEL_ORDER_NATIVE && layout->order != AV_CHANNEL_ORDER_AMBISONIC) {
+        if (layout->nb_channels == 2 && layout->order == AV_CHANNEL_ORDER_UNSPEC)
+            return mlt_channel_stereo;
         return (layout->nb_channels == 1) ? mlt_channel_mono : mlt_channel_independent;
     }
     unsigned long layout_id = layout->u.mask;

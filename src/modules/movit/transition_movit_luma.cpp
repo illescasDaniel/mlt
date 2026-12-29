@@ -39,6 +39,7 @@ static int get_image(mlt_frame a_frame,
                      int writable)
 {
     int error;
+    const mlt_image_format requested_format = *format;
 
     // Get the transition object
     mlt_transition transition = (mlt_transition) mlt_frame_pop_service(a_frame);
@@ -82,10 +83,16 @@ static int get_image(mlt_frame a_frame,
         uint8_t *a_image, *b_image, *c_image;
 
         // Get the images.
-        *format = mlt_image_movit;
-        error = mlt_frame_get_image(a_frame, &a_image, format, width, height, writable);
-        error = mlt_frame_get_image(b_frame, &b_image, format, width, height, writable);
-        error = mlt_frame_get_image(c_frame, &c_image, format, width, height, writable);
+        error = GlslManager::get_movit_image(a_frame, &a_image, format, width, height, writable);
+        if (!error)
+            error = GlslManager::get_movit_image(b_frame, &b_image, format, width, height, writable);
+        if (!error)
+            error = GlslManager::get_movit_image(c_frame, &c_image, format, width, height, writable);
+        if (error) {
+            *format = requested_format;
+            mlt_service_unlock(service);
+            return error;
+        }
 
         if (*width < 1 || *height < 1) {
             mlt_log_error(service, "Invalid size for get_image: %dx%d", *width, *height);
@@ -111,9 +118,14 @@ static int get_image(mlt_frame a_frame,
         uint8_t *a_image, *b_image;
 
         // Get the two images.
-        *format = mlt_image_movit;
-        error = mlt_frame_get_image(a_frame, &a_image, format, width, height, writable);
-        error = mlt_frame_get_image(b_frame, &b_image, format, width, height, writable);
+        error = GlslManager::get_movit_image(a_frame, &a_image, format, width, height, writable);
+        if (!error)
+            error = GlslManager::get_movit_image(b_frame, &b_image, format, width, height, writable);
+        if (error) {
+            *format = requested_format;
+            mlt_service_unlock(service);
+            return error;
+        }
 
         if (*width < 1 || *height < 1) {
             mlt_log_error(service, "Invalid size for get_image: %dx%d", *width, *height);

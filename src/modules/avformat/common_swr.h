@@ -1,6 +1,6 @@
 /*
  * common.h
- * Copyright (C) 2022 Meltytech, LLC
+ * Copyright (C) 2022-2026 Meltytech, LLC
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -36,6 +36,8 @@ typedef struct
     int out_channels;
     mlt_channel_layout in_layout;
     mlt_channel_layout out_layout;
+    mlt_position expected; // the filter: the next frame of the source
+    int ahead;             // the filter: how many samples of that frame ctx already has
 } mlt_swr_private_data;
 
 int mlt_configure_swr_context(mlt_service service, mlt_swr_private_data *pdata);

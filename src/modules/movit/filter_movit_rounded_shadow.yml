@@ -34,7 +34,9 @@ parameters:
 
   - identifier: shadow_color
     title: Shadow color
-    description: The alpha component is the strength of the shadow; 0 draws none.
+    description: >
+      The alpha component is the strength of the shadow; 0 draws none. The shadow
+      looks like a clip of the same color would, also in an HLG video.
     type: color
     default: "#00000000"
     mutable: yes

@@ -1032,7 +1032,6 @@ static int open_audio(mlt_properties properties,
             || !strcmp(oc->oformat->name, "3gp"))
             c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     } else {
-        mlt_log_warning(NULL, "%s: Unable to encode audio - disabling audio output.\n", __FILE__);
         audio_input_frame_size = 0;
     }
 
@@ -1329,6 +1328,12 @@ static AVFrame *alloc_picture(int pix_fmt, int width, int height)
             picture->format = pix_fmt;
             picture->width = width;
             picture->height = height;
+            // The first one may be encoded before anything is written to it: with real_time above 0
+            const ptrdiff_t linesize[4] = {picture->linesize[0],
+                                           picture->linesize[1],
+                                           picture->linesize[2],
+                                           picture->linesize[3]};
+            av_image_fill_black(picture->data, linesize, pix_fmt, AVCOL_RANGE_MPEG, width, height);
         } else {
             av_free(picture);
             picture = NULL;
@@ -2377,6 +2382,16 @@ static int encode_video(encode_ctx_t *enc_ctx,
         }
     } else if (avframe) {
         mlt_events_fire(properties, "consumer-frame-show", mlt_event_data_from_frame(frame));
+    } else {
+        // Dropped with real_time above 0: show the last picture again. One that would have to be
+        // uploaded to the graphics card once more leaves a gap instead.
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->pix_fmt);
+        if (enc_ctx->cuda || (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))) {
+            enc_ctx->frame_count++;
+            enc_ctx->video_pts = (double) enc_ctx->frame_count * av_q2d(c->time_base);
+            return 0;
+        }
+        avframe = converted_avframe;
     }
 
 #ifdef AVFMT_RAWPICTURE
@@ -2573,8 +2588,16 @@ static void *consumer_thread(void *arg)
     int header_written = 0;
 
     // Check for user selected format first
-    if (format != NULL)
+    int is_unknown = 0;
+    if (format != NULL) {
         fmt = av_guess_format(format, NULL, NULL);
+        if (!fmt) {
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no format \"%s\"; f=list lists the known ones\n",
+                          format);
+            is_unknown = 1;
+        }
+    }
 
     // Otherwise check on the filename
     if (fmt == NULL && filename != NULL)
@@ -2611,9 +2634,10 @@ static void *consumer_thread(void *arg)
             }
         } else {
             enc_ctx->audio_codec_id = AV_CODEC_ID_NONE;
-            mlt_log_warning(MLT_CONSUMER_SERVICE(consumer),
-                            "audio codec %s unrecognised - ignoring\n",
-                            acodec);
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no audio encoder \"%s\"; acodec=list lists the known ones\n",
+                          acodec);
+            is_unknown = 1;
         }
     } else {
         audio_codec = avcodec_find_encoder(enc_ctx->audio_codec_id);
@@ -2628,9 +2652,10 @@ static void *consumer_thread(void *arg)
             enc_ctx->video_codec_id = video_codec->id;
         } else {
             enc_ctx->video_codec_id = AV_CODEC_ID_NONE;
-            mlt_log_warning(MLT_CONSUMER_SERVICE(consumer),
-                            "video codec %s unrecognised - ignoring\n",
-                            vcodec);
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "there is no video encoder \"%s\"; vcodec=list lists the known ones\n",
+                          vcodec);
+            is_unknown = 1;
         }
     } else {
         video_codec = avcodec_find_encoder(enc_ctx->video_codec_id);
@@ -2652,6 +2677,31 @@ static void *consumer_thread(void *arg)
             }
             free(key);
         }
+    }
+
+    if (is_unknown) {
+        mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+        goto on_fatal_error;
+    }
+
+    // Refuse what can not be encoded before the streams are made of it
+    if ((enc_ctx->audio_codec_id != AV_CODEC_ID_NONE && !audio_codec)
+        || (enc_ctx->video_codec_id != AV_CODEC_ID_NONE && !video_codec)) {
+        mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                      "there is no encoder for the default codecs of the format %s; choose them "
+                      "with acodec and vcodec\n",
+                      fmt->name);
+        mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+        goto on_fatal_error;
+    }
+    const char *pix_fmt_property = mlt_properties_get(properties, "pix_fmt");
+    if (enc_ctx->video_codec_id != AV_CODEC_ID_NONE && pix_fmt_property
+        && av_get_pix_fmt(pix_fmt_property) == AV_PIX_FMT_NONE) {
+        mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                      "unknown pix_fmt \"%s\"; see 'ffmpeg -pix_fmts' for the known ones\n",
+                      pix_fmt_property);
+        mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+        goto on_fatal_error;
     }
 
     // Add audio and video streams
@@ -2690,7 +2740,7 @@ static void *consumer_thread(void *arg)
     if (enc_ctx->audio_codec_id != AV_CODEC_ID_NONE) {
         int is_multi = 0;
 #if HAVE_FFMPEG_CH_LAYOUT
-        AVChannelLayout ch_layout;
+        AVChannelLayout ch_layout = {0};
 #else
         int64_t ch_layout;
 #endif
@@ -2724,6 +2774,13 @@ static void *consumer_thread(void *arg)
             }
         }
         // single track
+        if (!is_multi && enc_ctx->channels <= 0) {
+            mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                          "channels must be 1 or more, not %d; use an=1 for no sound\n",
+                          enc_ctx->channels);
+            mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+            goto on_fatal_error;
+        }
         if (!is_multi) {
             mlt_channel_layout layout = mlt_audio_channel_layout_id(
                 mlt_properties_get(properties, "channel_layout"));
@@ -2802,14 +2859,14 @@ static void *consumer_thread(void *arg)
                                                          audio_codec,
                                                          enc_ctx->acodec_ctx[i]);
             if (!enc_ctx->audio_input_frame_size) {
-                // Remove the audio stream from the output context
-                unsigned int j;
-                for (j = 0; j < enc_ctx->oc->nb_streams; j++) {
-                    if (enc_ctx->oc->streams[j] == enc_ctx->audio_st[i])
-                        av_freep(&enc_ctx->oc->streams[j]);
-                }
-                --enc_ctx->oc->nb_streams;
-                enc_ctx->audio_st[i] = NULL;
+                mlt_log_error(MLT_CONSUMER_SERVICE(consumer),
+                              "the audio encoder %s can not be opened with %d Hz and %d channels; "
+                              "choose values it supports, or an=1 for no sound\n",
+                              audio_codec ? audio_codec->name : "",
+                              enc_ctx->frequency,
+                              enc_ctx->total_channels);
+                mlt_events_fire(properties, "consumer-fatal-error", mlt_event_data_none());
+                goto on_fatal_error;
             }
         }
 
@@ -3018,10 +3075,13 @@ static void *consumer_thread(void *arg)
 
         // While we have stuff to process, process...
         while (1) {
-            // Write interleaved audio and video frames
+            // Write interleaved audio and video frames.
+            // No more audio comes after the end, the video still in the queue is then written alone.
             if (!enc_ctx->video_st
-                || (enc_ctx->video_st && enc_ctx->audio_st[0]
-                    && enc_ctx->audio_pts < enc_ctx->video_pts)) {
+                || (enc_ctx->audio_st[0] && enc_ctx->audio_pts < enc_ctx->video_pts
+                    && !(enc_ctx->terminated
+                         && sample_fifo_used(enc_ctx->fifo)
+                                < enc_ctx->channels * enc_ctx->sample_bytes))) {
                 // Write audio
                 int fifo_frames = sample_fifo_used(enc_ctx->fifo)
                                   / (enc_ctx->audio_input_frame_size * enc_ctx->channels

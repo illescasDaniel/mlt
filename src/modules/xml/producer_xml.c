@@ -124,10 +124,11 @@ static char *serialise_branch(deserialise_context context, char *s)
     s[0] = 0;
     for (i = 0; i < n - 1; i++) {
         int len = strlen(s);
+        // An int in the deque only sets the low bits of the pointer
         snprintf(s + len,
                  BRANCH_SIG_LEN - len,
-                 "%" PRIu64 ".",
-                 (uint64_t) mlt_deque_peek(context->stack_branch, i));
+                 "%" PRIu32 ".",
+                 (uint32_t) (uintptr_t) mlt_deque_peek(context->stack_branch, i));
     }
     return s;
 }
@@ -996,6 +997,11 @@ static void on_start_entry(deserialise_context context, const xmlChar *name, con
                                                             NULL);
             if (producer != NULL)
                 mlt_properties_set_data(temp, "producer", producer, 0, NULL, NULL);
+            else
+                mlt_log_warning(NULL,
+                                "[producer_xml] an entry is left out: there is no producer \"%s\" "
+                                "before it\n",
+                                (const char *) atts[1]);
         }
     }
 
@@ -1014,6 +1020,13 @@ static void on_start_entry(deserialise_context context, const xmlChar *name, con
                 in = mlt_properties_get_position(temp, "in");
             if (mlt_properties_get(temp, "out"))
                 out = mlt_properties_get_position(temp, "out");
+            if (out >= 0 && in > out)
+                mlt_log_warning(NULL,
+                                "[producer_xml] an entry of the producer \"%s\" ends before it "
+                                "starts: in=%d out=%d\n",
+                                mlt_properties_get(MLT_PRODUCER_PROPERTIES(producer), "id"),
+                                (int) in,
+                                (int) out);
             mlt_playlist_append_io(MLT_PLAYLIST(parent), producer, in, out);
 
             // Handle the repeat property
@@ -1079,6 +1092,11 @@ static void on_start_track(deserialise_context context, const xmlChar *name, con
                                         0,
                                         NULL,
                                         NULL);
+            else
+                mlt_log_warning(NULL,
+                                "[producer_xml] a track is left out: there is no producer \"%s\" "
+                                "before it\n",
+                                (const char *) atts[1]);
         }
     }
 }
@@ -1834,7 +1852,7 @@ static char *url_decode(char *dest, char *src)
     char *p = dest;
 
     while (*src) {
-        if (*src == '%') {
+        if (*src == '%' && isxdigit((unsigned char) src[1]) && isxdigit((unsigned char) src[2])) {
             *p++ = (tohex(*(src + 1)) << 4) | tohex(*(src + 2));
             src += 3;
         } else {
@@ -1988,10 +2006,19 @@ static void context_close(deserialise_context context)
     free(context);
 }
 
-mlt_producer producer_xml_init(mlt_profile profile,
-                               mlt_service_type servtype,
-                               const char *id,
-                               char *data)
+// The XML documents this thread is loading, the innermost first.
+struct loading_s
+{
+    const char *data;
+    struct loading_s *outer;
+};
+static _Thread_local struct loading_s *loading = NULL;
+#define MAX_NESTED_XML 32
+
+static mlt_producer load_xml(mlt_profile profile,
+                             mlt_service_type servtype,
+                             const char *id,
+                             char *data)
 {
     xmlSAXHandler *sax, *sax_orig;
     deserialise_context context;
@@ -2018,7 +2045,9 @@ mlt_producer producer_xml_init(mlt_profile profile,
     if (is_filename) {
         mlt_properties_set_string(context->params, "_mlt_xml_resource", data);
         filename = mlt_properties_get(context->params, "_mlt_xml_resource");
-        parse_url(context->params, url_decode(filename, data));
+        // A file with that very name has no parameters
+        if (!file_exists(filename))
+            parse_url(context->params, url_decode(filename, data));
 
         // We need the directory prefix which was used for the xml
         if (strchr(filename, '/') || strchr(filename, '\\')) {
@@ -2039,13 +2068,6 @@ mlt_producer producer_xml_init(mlt_profile profile,
                 free(real);
                 free(cwd);
             }
-        }
-
-        if (!file_exists(filename)) {
-            // Try the un-converted text encoding as a fallback.
-            // Fixes launching melt as child process from Shotcut on Windows
-            // when there are extended characters in the path.
-            filename = mlt_properties_get(context->params, "_mlt_xml_resource");
         }
 
         if (!file_exists(filename)) {
@@ -2255,4 +2277,30 @@ mlt_producer producer_xml_init(mlt_profile profile,
     context_close(context);
 
     return MLT_PRODUCER(service);
+}
+
+mlt_producer producer_xml_init(mlt_profile profile,
+                               mlt_service_type servtype,
+                               const char *id,
+                               char *data)
+{
+    struct loading_s self = {data, loading};
+    int depth = 0;
+
+    // A document that contains itself would never end
+    for (struct loading_s *outer = loading; data && outer; outer = outer->outer) {
+        if (++depth == MAX_NESTED_XML || !strcmp(outer->data, data)) {
+            mlt_log_error(NULL,
+                          "[producer_xml] \"%.200s\" is left out: it contains itself or is nested "
+                          "more than %d deep\n",
+                          data,
+                          MAX_NESTED_XML);
+            return NULL;
+        }
+    }
+
+    loading = data ? &self : loading;
+    mlt_producer producer = load_xml(profile, servtype, id, data);
+    loading = self.outer;
+    return producer;
 }

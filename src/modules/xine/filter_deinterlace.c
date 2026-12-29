@@ -62,6 +62,11 @@ static yadif_filter *init_yadif(int width, int height)
     yadif->udest = (unsigned char *) mlt_pool_alloc(yadif->yheight * yadif->uvpitch);
     yadif->vdest = (unsigned char *) mlt_pool_alloc(yadif->yheight * yadif->uvpitch);
 
+    // The filter also reads a few pixels beyond both ends of a row, which are only padding
+    memset(yadif->ysrc, 0, yadif->yheight * yadif->ypitch);
+    memset(yadif->usrc, 0, yadif->yheight * yadif->uvpitch);
+    memset(yadif->vsrc, 0, yadif->yheight * yadif->uvpitch);
+
     return yadif;
 }
 

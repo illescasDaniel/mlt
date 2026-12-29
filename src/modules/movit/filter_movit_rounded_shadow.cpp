@@ -17,10 +17,10 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
 
-#include <framework/mlt.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <framework/mlt.h>
 #include <string>
 #include <vector>
 
@@ -54,9 +54,9 @@ inline void blur_step(uint8_t &pixel, int &z, int alpha)
 // Qt's expblur() on a plane: every row forwards and backwards, then every column.
 void exponential_blur(std::vector<uint8_t> &plane, int w, int h, double radius)
 {
-    const int alpha = radius <= 1e-5
-                          ? (1 << 12) - 1
-                          : int(std::lround((1 << 12) * (1.0 - std::pow(2.0 / 255.0, 1.0 / radius))));
+    const int alpha = radius <= 1e-5 ? (1 << 12) - 1
+                                     : int(std::lround(
+                                         (1 << 12) * (1.0 - std::pow(2.0 / 255.0, 1.0 / radius))));
     for (int y = 0; y < h; ++y) {
         uint8_t *row = &plane[size_t(y) * w];
         int z = 0;
@@ -144,8 +144,16 @@ vec4 FUNCNAME(vec2 tc) {
         check_error();
         glBindTexture(GL_TEXTURE_2D, m_texture);
         check_error();
-        const std::vector<float> key = {float(m_width), float(m_height), m_rect[0], m_rect[1], m_rect[2],
-                                        m_rect[3],      corner(),        m_blur,    m_offset_x, m_offset_y,
+        const std::vector<float> key = {float(m_width),
+                                        float(m_height),
+                                        m_rect[0],
+                                        m_rect[1],
+                                        m_rect[2],
+                                        m_rect[3],
+                                        corner(),
+                                        m_blur,
+                                        m_offset_x,
+                                        m_offset_y,
                                         m_shadow_color[3] > 0.f ? 1.f : 0.f};
         if (key != m_key) {
             update_shadow();
@@ -178,7 +186,8 @@ private:
 
         if (m_shadow_color[3] > 0.f && m_rect[2] > 0.f && m_rect[3] > 0.f) {
             // The part of the frame the shadow can reach, as in the qt dropshadow filter.
-            const int margin = 64 + int(std::ceil(4.f * m_blur)) + int(std::ceil(std::fabs(m_offset_x)))
+            const int margin = 64 + int(std::ceil(4.f * m_blur))
+                               + int(std::ceil(std::fabs(m_offset_x)))
                                + int(std::ceil(std::fabs(m_offset_y)));
             const int left = std::max(0, (int(std::floor(m_rect[0])) - margin) & ~15);
             const int top = std::max(0, (int(std::floor(m_rect[1])) - margin) & ~15);
@@ -229,7 +238,11 @@ private:
                     for (int i = 0; i < scale; ++i) {
                         const float d = rounded_rect_distance(x0 + x * scale + i + 0.5f,
                                                               y0 + y * scale + j + 0.5f,
-                                                              cx, cy, half_w, half_h, r);
+                                                              cx,
+                                                              cy,
+                                                              half_w,
+                                                              half_h,
+                                                              r);
                         sum += std::max(0.f, std::min(1.f, 0.5f - d));
                     }
                 plane[size_t(y) * w + x] = uint8_t(std::lround(255.f * sum / (scale * scale)));
@@ -250,10 +263,13 @@ private:
     std::vector<float> m_key;
 };
 
-// Rec. 709 to linear, the curve MltInput uses for RGB images.
-double to_linear(int value)
+// The curve that movit.convert reads RGB images with, so that the shadow has the colour that a picture would have.
+double to_linear(int value, bool hlg)
 {
     const double v = value / 255.0;
+    if (hlg) // ITU-R BT.2100, the inverse of the HLG OETF
+        return v <= 0.5 ? v * v / 3.0
+                        : (std::exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
     return v < 0.081 ? v / 4.5 : std::pow((v + 0.099) / 1.099, 1.0 / 0.45);
 }
 
@@ -270,14 +286,16 @@ static int get_image(mlt_frame frame,
     mlt_properties properties = MLT_FILTER_PROPERTIES(filter);
     mlt_profile profile = mlt_service_profile(MLT_FILTER_SERVICE(filter));
 
-    *format = mlt_image_movit;
-    int error = mlt_frame_get_image(frame, image, format, width, height, writable);
-    if (*width < 1 || *height < 1) {
-        mlt_log_error(MLT_FILTER_SERVICE(filter), "Invalid size for get_image: %dx%d", *width, *height);
-        return error;
-    }
+    int error = GlslManager::get_movit_image(frame, image, format, width, height, writable);
     if (error)
         return error;
+    if (*width < 1 || *height < 1) {
+        mlt_log_error(MLT_FILTER_SERVICE(filter),
+                      "Invalid size for get_image: %dx%d",
+                      *width,
+                      *height);
+        return error;
+    }
 
     GlslManager::get_instance()->lock_service(frame);
     mlt_position position = mlt_filter_get_position(filter, frame);
@@ -297,8 +315,11 @@ static int get_image(mlt_frame frame,
                           * 0.5 * std::min(rect.w, rect.h);
 
     // Same parameters as dropshadow.
-    const mlt_color color = mlt_properties_anim_get_color(properties, "shadow_color", position, length);
-    const double blur = mlt_properties_anim_get_double(properties, "shadow_radius", position, length);
+    const bool hlg = GlslManager::is_hlg_output(MLT_FRAME_PROPERTIES(frame));
+    const mlt_color color
+        = mlt_properties_anim_get_color(properties, "shadow_color", position, length);
+    const double blur
+        = mlt_properties_anim_get_double(properties, "shadow_radius", position, length);
     const double x = mlt_properties_anim_get_double(properties, "shadow_x", position, length);
     const double y = mlt_properties_anim_get_double(properties, "shadow_y", position, length);
 
@@ -307,9 +328,15 @@ static int get_image(mlt_frame frame,
     mlt_properties_set_double(properties, "_movit.parms.vec4.rect[2]", rect.w);
     mlt_properties_set_double(properties, "_movit.parms.vec4.rect[3]", rect.h);
     mlt_properties_set_double(properties, "_movit.parms.float.radius", radius);
-    mlt_properties_set_double(properties, "_movit.parms.vec4.shadow_color[0]", to_linear(color.r));
-    mlt_properties_set_double(properties, "_movit.parms.vec4.shadow_color[1]", to_linear(color.g));
-    mlt_properties_set_double(properties, "_movit.parms.vec4.shadow_color[2]", to_linear(color.b));
+    mlt_properties_set_double(properties,
+                              "_movit.parms.vec4.shadow_color[0]",
+                              to_linear(color.r, hlg));
+    mlt_properties_set_double(properties,
+                              "_movit.parms.vec4.shadow_color[1]",
+                              to_linear(color.g, hlg));
+    mlt_properties_set_double(properties,
+                              "_movit.parms.vec4.shadow_color[2]",
+                              to_linear(color.b, hlg));
     mlt_properties_set_double(properties, "_movit.parms.vec4.shadow_color[3]", color.a / 255.0);
     mlt_properties_set_double(properties, "_movit.parms.float.blur", std::max(0.0, blur * scale_x));
     mlt_properties_set_double(properties, "_movit.parms.float.offset_x", x * scale_x);

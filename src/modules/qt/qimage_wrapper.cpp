@@ -1,6 +1,6 @@
 /*
  * qimage_wrapper.cpp -- a Qt/QImage based producer for MLT
- * Copyright (C) 2006-2023 Meltytech, LLC
+ * Copyright (C) 2006-2026 Meltytech, LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -429,12 +429,40 @@ extern void make_tempfile(producer_qimage self, const char *xml)
     }
 }
 
+static const char *find_conversion(const char *name)
+{
+    while ((name = strchr(name, '%')) && name[1] == '%') // that is a percent sign
+        name += 2;
+    return name;
+}
+
+// Whether the only conversion in the name is one like %d or %04d, for the number of the picture.
+static bool is_sequence_pattern(const char *filename)
+{
+    const char *start = find_conversion(filename);
+    if (!start || find_conversion(start + 1))
+        return false;
+    int digits = 0;
+    const char *p = start + 1 + strspn(start + 1, "-+ #0");
+    for (int i = 0; i < 2; i++) {
+        size_t n = strspn(p, "0123456789");
+        digits = qMax(digits, n > 0 ? QByteArray(p, qMin(n, size_t(6))).toInt() : 0);
+        p += n;
+        if (i == 0 && *p == '.')
+            p++;
+        else
+            break;
+    }
+    // A file name can not be longer than 255
+    return digits < 256 && (*p == 'd' || *p == 'i' || *p == 'u');
+}
+
 int load_sequence_sprintf(producer_qimage self, mlt_properties properties, const char *filename)
 {
     int result = 0;
 
     // Obtain filenames with pattern
-    if (filename && strchr(filename, '%')) {
+    if (filename && is_sequence_pattern(filename)) {
         // handle picture sequences
         int i = mlt_properties_get_int(properties, "begin");
         int keyvalue = 0;
@@ -459,6 +487,11 @@ int load_sequence_sprintf(producer_qimage self, mlt_properties properties, const
         }
     }
     return result;
+}
+
+int is_existing_file(const char *filename)
+{
+    return filename && QFileInfo(QString::fromUtf8(filename)).isFile();
 }
 
 int load_folder(producer_qimage self, const char *filename)

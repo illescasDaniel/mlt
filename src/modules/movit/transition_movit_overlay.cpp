@@ -58,9 +58,15 @@ static int get_image(mlt_frame a_frame,
     uint8_t *a_image, *b_image;
 
     // Get the two images.
-    *format = mlt_image_movit;
-    mlt_frame_get_image(a_frame, &a_image, format, width, height, writable);
-    error = mlt_frame_get_image(b_frame, &b_image, format, width, height, writable);
+    const mlt_image_format requested_format = *format;
+    error = GlslManager::get_movit_image(a_frame, &a_image, format, width, height, writable);
+    if (!error)
+        error = GlslManager::get_movit_image(b_frame, &b_image, format, width, height, writable);
+    if (error) {
+        *format = requested_format;
+        mlt_service_unlock(service);
+        return error;
+    }
 
     if (*width < 1 || *height < 1) {
         mlt_log_error(service, "Invalid size for get_image: %dx%d", *width, *height);

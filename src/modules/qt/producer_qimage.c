@@ -1,6 +1,6 @@
 /*
  * producer_image.c -- a Qt/QImage based producer for MLT
- * Copyright (C) 2006-2024 Meltytech, LLC
+ * Copyright (C) 2006-2026 Meltytech, LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -174,9 +174,9 @@ static int load_sequence_querystring(producer_qimage self,
         char *s = strdup(filename);
         char *querystring = strrchr(s, '?');
         *querystring++ = '\0';
-        if (strstr(filename, "begin="))
+        if (strstr(querystring, "begin="))
             mlt_properties_set(properties, "begin", strstr(querystring, "begin=") + 6);
-        else if (strstr(filename, "begin:"))
+        else if (strstr(querystring, "begin:"))
             mlt_properties_set(properties, "begin", strstr(querystring, "begin:") + 6);
         // Coerce to an int value so serialization does not have any extra query string cruft
         mlt_properties_set_int(properties, "begin", mlt_properties_get_int(properties, "begin"));
@@ -191,10 +191,13 @@ static void load_filenames(producer_qimage self, mlt_properties properties)
     char *filename = mlt_properties_get(properties, "resource");
     self->filenames = mlt_properties_new();
 
-    if (!load_svg(self, properties, filename)
-        && !load_sequence_querystring(self, properties, filename)
-        && !load_sequence_sprintf(self, properties, filename)
-        && !load_sequence_deprecated(self, properties, filename) && !load_folder(self, filename)) {
+    // A file with that very name is never a pattern
+    if (is_existing_file(filename)
+        || (!load_svg(self, properties, filename)
+            && !load_sequence_querystring(self, properties, filename)
+            && !load_sequence_sprintf(self, properties, filename)
+            && !load_sequence_deprecated(self, properties, filename)
+            && !load_folder(self, filename))) {
         mlt_properties_set(self->filenames, "0", filename);
     }
     self->count = mlt_properties_count(self->filenames);

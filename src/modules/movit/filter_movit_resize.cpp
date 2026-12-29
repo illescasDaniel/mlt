@@ -18,6 +18,7 @@
  */
 
 #include <assert.h>
+#include <float.h>
 #include <framework/mlt.h>
 #include <math.h>
 #include <stdlib.h>
@@ -72,6 +73,9 @@ static int get_image(mlt_frame frame,
     int owidth = *width;
     int oheight = *height;
 
+    // A rectangle whose size is 0, or rounds to it, shows nothing.
+    bool empty = false;
+
     // Use a mlt_rect to compute position and size
     mlt_rect rect;
     rect.x = rect.y = 0.0;
@@ -86,6 +90,7 @@ static int get_image(mlt_frame frame,
             rect.y *= profile->height;
             rect.h *= profile->height;
         }
+        const bool has_size = rect.w != DBL_MIN && rect.h != DBL_MIN;
         double scale = mlt_profile_scale_width(profile, *width);
         rect.x *= scale;
         rect.w *= scale;
@@ -101,6 +106,7 @@ static int get_image(mlt_frame frame,
             owidth = lrintf(rect.w);
             oheight = lrintf(rect.h);
         }
+        empty = has_size && (lrintf(rect.w) < 1 || lrintf(rect.h) < 1);
     }
 
     // Check for the special case - no aspect ratio means no problem :-)
@@ -139,8 +145,11 @@ static int get_image(mlt_frame frame,
         }
 
         // Now calculate the actual image size that we want
+        const bool has_size = owidth > 0 && oheight > 0 && real_width > 0 && real_height > 0;
         owidth = lrint(scaled_width * owidth / normalized_width);
         oheight = lrint(scaled_height * oheight / normalized_height);
+        if (has_size && mlt_properties_get(properties, "resize.rect"))
+            empty = empty || owidth < 1 || oheight < 1;
 
         mlt_log_debug(MLT_FILTER_SERVICE(filter),
                       "real %dx%d normalized %dx%d output %dx%d sar %f in-dar %f out-dar %f\n",
@@ -160,9 +169,14 @@ static int get_image(mlt_frame frame,
 
     mlt_properties_set_int(properties, "resize.distort", 0);
 
+    // There is no image of size 0. Take a small one, which is put outside of the frame below.
+    if (empty)
+        owidth = oheight = 16;
+
     // Now get the image
-    *format = mlt_image_movit;
-    error = mlt_frame_get_image(frame, image, format, &owidth, &oheight, writable);
+    error = GlslManager::get_movit_image(frame, image, format, &owidth, &oheight, writable);
+    if (error)
+        return error;
 
     // Offset the position according to alignment
     if (mlt_properties_get(properties, "resize.rect")) {
@@ -171,6 +185,8 @@ static int get_image(mlt_frame frame,
         float h = float(rect.h - oheight);
         rect.x += w * alignment_parse(mlt_properties_get(properties, "resize.halign")) / 2.0f;
         rect.y += h * alignment_parse(mlt_properties_get(properties, "resize.valign")) / 2.0f;
+        if (empty)
+            rect.x = 2.0 * *width;
     } else {
         // default center if no rect
         float w = float(*width - owidth);
