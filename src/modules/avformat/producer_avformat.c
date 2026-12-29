@@ -1178,7 +1178,6 @@ static int setup_hwaccel_filters(producer_avformat self,
                                  const char *filter_name,
                                  double scale_factor)
 {
-    mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
     AVStream *stream = self->video_format->streams[self->video_index];
     AVRational frame_rate = guess_frame_rate(self, stream);
 
@@ -1486,7 +1485,6 @@ static int apply_hwaccel_filters(producer_avformat self, mlt_producer producer)
 
 static int setup_video_filters(producer_avformat self)
 {
-    mlt_properties properties = MLT_PRODUCER_PROPERTIES(self->parent);
     AVFormatContext *format = self->video_format;
     AVStream *stream = format->streams[self->video_index];
     AVCodecParameters *codec_params = stream->codecpar;
@@ -3201,8 +3199,7 @@ static int producer_get_image_impl(producer_avformat self,
     }
     if (self->image_cache) {
         mlt_destructor release;
-        mlt_frame original
-            = get_cached_picture(self, frame, position, *format, writable, &release);
+        mlt_frame original = get_cached_picture(self, frame, position, *format, writable, &release);
         if (original
             && (*format == mlt_image_none
                 || *format == mlt_properties_get_int(MLT_FRAME_PROPERTIES(original), "format"))) {

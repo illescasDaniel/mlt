@@ -471,7 +471,6 @@ static int is_done(mlt_producer producer, mlt_consumer consumer)
 
 static void transport(mlt_producer producer, mlt_consumer consumer)
 {
-    mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
     int silent = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "silent");
     int progress = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "progress");
     int is_getc = mlt_properties_get_int(MLT_CONSUMER_PROPERTIES(consumer), "melt_getc");

@@ -80,7 +80,7 @@ struct cuda_target
     AVBufferRef *device_ref;
     AVBufferRef *frames_ref;
     CudaFunctions *cu;
-    cuda_slot slots[CUDA_SURFACES];
+    cuda_slot pool[CUDA_SURFACES];
     AVFrame *upload;
 };
 
@@ -90,12 +90,12 @@ static void target_free(cuda_target *self)
     if (self->cu && self->base.context
         && self->cu->cuCtxPushCurrent((CUcontext) self->base.context) == CUDA_SUCCESS) {
         for (int i = 0; i < CUDA_SURFACES; i++)
-            if (self->slots[i].base.event)
-                self->cu->cuEventDestroy((CUevent) self->slots[i].base.event);
+            if (self->pool[i].base.event)
+                self->cu->cuEventDestroy((CUevent) self->pool[i].base.event);
         self->cu->cuCtxPopCurrent(&dummy);
     }
     for (int i = 0; i < CUDA_SURFACES; i++)
-        av_frame_free(&self->slots[i].frame);
+        av_frame_free(&self->pool[i].frame);
     av_frame_free(&self->upload);
     av_buffer_unref(&self->frames_ref);
     av_buffer_unref(&self->device_ref);
@@ -151,8 +151,8 @@ static mlt_cuda_surface target_acquire(mlt_cuda_target base)
     pthread_mutex_lock(&self->mutex);
     while (!self->closed) {
         for (int i = 0; !slot && i < CUDA_SURFACES; i++)
-            if (!self->slots[i].busy)
-                slot = &self->slots[i];
+            if (!self->pool[i].busy)
+                slot = &self->pool[i];
         if (slot || self->stalled)
             break;
         if (pthread_cond_timedwait(&self->cond, &self->mutex, &deadline) == ETIMEDOUT) {
@@ -291,14 +291,14 @@ static cuda_target *target_new(const AVCodec *codec, int width, int height, cons
     for (int i = 0; ok && i < CUDA_SURFACES; i++) {
         CUevent event = NULL;
         ok = self->cu->cuEventCreate(&event, CU_EVENT_BLOCKING_SYNC) == CUDA_SUCCESS;
-        self->slots[i].base.event = event;
+        self->pool[i].base.event = event;
     }
     self->cu->cuCtxPopCurrent(&dummy);
     if (!ok)
         goto fail;
 
     for (int i = 0; i < CUDA_SURFACES; i++) {
-        cuda_slot *slot = &self->slots[i];
+        cuda_slot *slot = &self->pool[i];
         slot->target = self;
         slot->base.finish = surface_finish;
         slot->base.download = surface_download;
