@@ -429,11 +429,18 @@ extern void make_tempfile(producer_qimage self, const char *xml)
     }
 }
 
+static const char *find_conversion(const char *name)
+{
+    while ((name = strchr(name, '%')) && name[1] == '%') // that is a percent sign
+        name += 2;
+    return name;
+}
+
 // Whether the only conversion in the name is one like %d or %04d, for the number of the picture.
 static bool is_sequence_pattern(const char *filename)
 {
-    const char *start = strchr(filename, '%');
-    if (!start || strchr(start + 1, '%'))
+    const char *start = find_conversion(filename);
+    if (!start || find_conversion(start + 1))
         return false;
     int digits = 0;
     const char *p = start + 1 + strspn(start + 1, "-+ #0");

@@ -1328,6 +1328,12 @@ static AVFrame *alloc_picture(int pix_fmt, int width, int height)
             picture->format = pix_fmt;
             picture->width = width;
             picture->height = height;
+            // The first one may be encoded before anything is written to it: with real_time above 0
+            const ptrdiff_t linesize[4] = {picture->linesize[0],
+                                           picture->linesize[1],
+                                           picture->linesize[2],
+                                           picture->linesize[3]};
+            av_image_fill_black(picture->data, linesize, pix_fmt, AVCOL_RANGE_MPEG, width, height);
         } else {
             av_free(picture);
             picture = NULL;

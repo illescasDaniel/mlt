@@ -38,8 +38,8 @@ static bool has_percent(const char *rect)
 
 // The opacity of the rectangle at this position, 0 to 1. A rectangle without a fifth number is opaque, also when other
 // keyframes have one. That is why the numbers are not taken from the interpolated rectangle: they get an animation of their
-// own, made again when the rectangle changes.
-static double get_opacity(mlt_filter filter, mlt_frame frame, double value)
+// own, made again when the rectangle changes. The same goes for the unit: the text of all keyframes takes long to make.
+static double get_opacity(mlt_filter filter, mlt_frame frame, double value, bool &is_percent)
 {
     mlt_properties properties = MLT_FILTER_PROPERTIES(filter);
     mlt_position length = mlt_filter_get_length2(filter, frame);
@@ -51,9 +51,12 @@ static double get_opacity(mlt_filter filter, mlt_frame frame, double value)
             mlt_properties key = mlt_frame_unique_properties(frame, MLT_FILTER_SERVICE(filter));
             struct mlt_animation_item_s item;
             item.property = mlt_property_init();
+            bool is_percent = false;
             mlt_properties_clear(properties, "_opacity");
             for (int i = 0; i < count && !mlt_animation_key_get(animation, &item, i); i++) {
-                mlt_properties_set_string(key, "rect", mlt_property_get_string(item.property));
+                const char *rect = mlt_property_get_string(item.property);
+                is_percent = is_percent || has_percent(rect);
+                mlt_properties_set_string(key, "rect", rect);
                 const double opacity = mlt_properties_get_rect(key, "rect").o;
                 mlt_properties_anim_set_double(properties,
                                                "_opacity",
@@ -66,13 +69,17 @@ static double get_opacity(mlt_filter filter, mlt_frame frame, double value)
             mlt_animation_set_loop(mlt_properties_get_animation(properties, "_opacity"),
                                    mlt_animation_get_loop(animation));
             mlt_properties_set_position(properties, "_opacity_length", length);
+            mlt_properties_set_int(properties, "_is_percent", is_percent);
         }
         value = mlt_properties_anim_get_double(properties,
                                                "_opacity",
                                                mlt_filter_get_position(filter, frame),
                                                length);
-    } else if (value == DBL_MIN) {
-        value = 1.0;
+        is_percent = mlt_properties_get_int(properties, "_is_percent");
+    } else {
+        is_percent = has_percent(mlt_properties_get(properties, "rect"));
+        if (value == DBL_MIN)
+            value = 1.0;
     }
     return CLAMP(value, 0.0, 1.0);
 }
@@ -129,7 +136,9 @@ static mlt_frame process(mlt_filter filter, mlt_frame frame)
     mlt_position position = mlt_filter_get_position(filter, frame);
     mlt_position length = mlt_filter_get_length2(filter, frame);
     auto rect = mlt_properties_anim_get_rect(properties, "rect", position, length);
-    if (has_percent(mlt_properties_get(properties, "rect"))) {
+    bool is_percent;
+    const double opacity = get_opacity(filter, frame, rect.o, is_percent);
+    if (is_percent) {
         // The frame gets numbers without the unit.
         mlt_profile profile = mlt_service_profile(MLT_FILTER_SERVICE(filter));
         rect.x *= profile->width;
@@ -143,7 +152,6 @@ static mlt_frame process(mlt_filter filter, mlt_frame frame)
     mlt_properties_set(frame_props, "resize.halign", mlt_properties_get(properties, "halign"));
     mlt_properties_set(frame_props, "resize.valign", mlt_properties_get(properties, "valign"));
 
-    const double opacity = get_opacity(filter, frame, rect.o);
     if (opacity < 1.0) {
         mlt_properties_set_double(mlt_frame_unique_properties(frame, MLT_FILTER_SERVICE(filter)),
                                   "opacity",

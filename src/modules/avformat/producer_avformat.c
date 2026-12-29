@@ -3457,6 +3457,9 @@ static int producer_get_image_impl(producer_avformat self,
                     self->video_send_result = avcodec_send_packet(self->video_codec, &self->pkt);
                     if (self->video_send_result == 0 && self->pkt.data)
                         ++self->video_in_decoder;
+                    // One that was skipped before it is too old now
+                    if (held_packet)
+                        av_packet_unref(held_packet);
                     mlt_log_debug(MLT_PRODUCER_SERVICE(producer),
                                   "decoded video packet with size %d => %d\n",
                                   self->pkt.size,
