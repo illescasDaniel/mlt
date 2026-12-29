@@ -19,10 +19,10 @@
 
 #include "common.h"
 #include "math.h"
+#include <cstdlib>
 #include <framework/mlt_log.h>
 #include <mlt++/Mlt.h>
 #include <QImage>
-#include <cstdlib>
 #include <QPainter>
 #include <QPainterPath>
 #include <QString>
@@ -91,7 +91,8 @@ static int get_image(mlt_frame frame,
         // Drawn at the same integer position under the same clip, the result is identical.
         static const bool full = getenv("MLT_QTCROP_FULL_FRAME") != nullptr;
         QRect box = full ? bgImage.rect()
-                         : path.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2) & bgImage.rect();
+                         : path.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2)
+                               & bgImage.rect();
         fgImage = bgImage.copy(box);
         bgImage.fill(QColor(color.r, color.g, color.b, color.a));
         painter.setClipPath(path);

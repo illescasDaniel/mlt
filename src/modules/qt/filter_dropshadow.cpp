@@ -232,8 +232,11 @@ static QRect opaque_interior(const std::vector<uint8_t> &alpha, int w, int h)
 class CachedDropShadowEffect : public QGraphicsEffect
 {
 public:
-    CachedDropShadowEffect(
-        ShadowCache *cache, const QColor &color, qreal radius, const QPointF &offset, EffectInfo *info)
+    CachedDropShadowEffect(ShadowCache *cache,
+                           const QColor &color,
+                           qreal radius,
+                           const QPointF &offset,
+                           EffectInfo *info)
         : m_cache(cache)
         , m_info(info)
         , m_color(color)
@@ -255,7 +258,9 @@ protected:
             return;
         }
         QPoint offset;
-        const QPixmap pixmap = sourcePixmap(Qt::DeviceCoordinates, &offset, PadToEffectiveBoundingRect);
+        const QPixmap pixmap = sourcePixmap(Qt::DeviceCoordinates,
+                                            &offset,
+                                            PadToEffectiveBoundingRect);
         if (pixmap.isNull())
             return;
 
@@ -320,8 +325,9 @@ private:
 
         std::lock_guard<std::mutex> lock(m_cache->mutex);
         ShadowCache &c = *m_cache;
-        if (c.valid && c.size == px.size() && c.dpr == px.devicePixelRatio() && c.format == img.format()
-            && c.color == m_color && c.radius == m_radius && c.offset == m_offset && c.alpha == alpha) {
+        if (c.valid && c.size == px.size() && c.dpr == px.devicePixelRatio()
+            && c.format == img.format() && c.color == m_color && c.radius == m_radius
+            && c.offset == m_offset && c.alpha == alpha) {
             ++c.hits;
             if (inner) {
                 if (c.inner.isNull())
@@ -428,7 +434,11 @@ static void fast_apply(const FastData &fd, QImage &img, QPoint org)
     uchar *base = img.bits() + org.y() * bpl + org.x() * 4;
     // The strips first: Qt reads their input, and the outside copy below may overlap them (with the same values).
     for (const QRect &r : fd.strips) {
-        QImage view(base + r.y() * bpl + r.x() * 4, r.width(), r.height(), bpl, QImage::Format_RGBA8888);
+        QImage view(base + r.y() * bpl + r.x() * 4,
+                    r.width(),
+                    r.height(),
+                    bpl,
+                    QImage::Format_RGBA8888);
         // As QPixmap::fromImage converts the layer (out of place), then draw as CachedDropShadowEffect::draw does.
         const QImage layer = view.convertToFormat(fd.pxFormat);
         const QPixmap pm = QPixmap::fromImage(layer, Qt::NoFormatConversion);
@@ -464,8 +474,9 @@ static std::shared_ptr<FastData> fast_build(const FastKey &key,
 {
     const int w = key.region.width(), h = key.region.height();
     const QRect &b = key.box;
-    if (!info.used || !info.identity || info.pxDpr != 1 || info.pxFormat != QImage::Format_ARGB32_Premultiplied
-        || info.itemFormat != info.pxFormat || info.shadow.isNull() || info.shadow.size() != info.pxSize
+    if (!info.used || !info.identity || info.pxDpr != 1
+        || info.pxFormat != QImage::Format_ARGB32_Premultiplied || info.itemFormat != info.pxFormat
+        || info.shadow.isNull() || info.shadow.size() != info.pxSize
         || info.shadow.devicePixelRatio() != 1 || info.offset.x() > 0
         || !QRect(info.offset, info.pxSize).contains(QRect(0, 0, w, h)) || b.isEmpty())
         return nullptr;
@@ -552,20 +563,21 @@ static long fast_compare(
                 continue;
             ++n;
             if (log && logged.fetch_add(1) < 40)
-                mlt_log_error(nullptr,
-                              "[filter dropshadow] dropshadow-fast verify: %s frame %d %s pixel (%d,%d) "
-                              "in region (%d,%d %dx%d): fast %08x reference %08x\n",
-                              what,
-                              int(pos),
-                              fd ? fast_part(*fd, x, y) : "?",
-                              x,
-                              y,
-                              fd ? fd->key.region.x() : 0,
-                              fd ? fd->key.region.y() : 0,
-                              a.width(),
-                              a.height(),
-                              ra[x],
-                              rb[x]);
+                mlt_log_error(
+                    nullptr,
+                    "[filter dropshadow] dropshadow-fast verify: %s frame %d %s pixel (%d,%d) "
+                    "in region (%d,%d %dx%d): fast %08x reference %08x\n",
+                    what,
+                    int(pos),
+                    fd ? fast_part(*fd, x, y) : "?",
+                    x,
+                    y,
+                    fd ? fd->key.region.x() : 0,
+                    fd ? fd->key.region.y() : 0,
+                    a.width(),
+                    a.height(),
+                    ra[x],
+                    rb[x]);
         }
     }
     return n;
@@ -575,7 +587,8 @@ static void fast_summary(const ShadowCache &c, int level)
 {
     mlt_log(nullptr,
             level,
-            "[filter dropshadow] dropshadow-fast%s: %ld replayed, %ld not, %ld fills, %ld rejected; verify: %ld "
+            "[filter dropshadow] dropshadow-fast%s: %ld replayed, %ld not, %ld fills, %ld "
+            "rejected; verify: %ld "
             "frames, %ld identical, %ld mismatched\n",
             level == MLT_LOG_ERROR ? " verify" : "",
             c.fast_hits,
@@ -658,7 +671,8 @@ static int get_image(mlt_frame frame,
             key.frame = qimg.size();
             key.region = region;
             key.box = box.translated(-region.topLeft());
-            key.color = (quint32(color.r) << 24) | (quint32(color.g) << 16) | (quint32(color.b) << 8) | color.a;
+            key.color = (quint32(color.r) << 24) | (quint32(color.g) << 16)
+                        | (quint32(color.b) << 8) | color.a;
             key.radius = radius;
             key.x = x;
             key.y = y;
@@ -705,7 +719,8 @@ static int get_image(mlt_frame frame,
                     if (n) {
                         ++cache->mismatched;
                         mlt_log_error(nullptr,
-                                      "[filter dropshadow] dropshadow-fast verify: frame %d: %ld pixels differ\n",
+                                      "[filter dropshadow] dropshadow-fast verify: frame %d: %ld "
+                                      "pixels differ\n",
                                       int(fpos),
                                       n);
                     } else {
@@ -720,7 +735,11 @@ static int get_image(mlt_frame frame,
                     long n = -1;
                     if (nfd) {
                         fast_apply(*nfd, input, QPoint());
-                        n = fast_compare(input, out, nfd.get(), fpos, fast == 2 ? "self-check" : nullptr);
+                        n = fast_compare(input,
+                                         out,
+                                         nfd.get(),
+                                         fpos,
+                                         fast == 2 ? "self-check" : nullptr);
                     }
                     std::lock_guard<std::mutex> lock(cache->mutex);
                     ++cache->fills;
@@ -732,7 +751,8 @@ static int get_image(mlt_frame frame,
                         ++cache->rejects;
                         if (n > 0)
                             mlt_log_warning(nullptr,
-                                            "[filter dropshadow] dropshadow-fast: frame %d: replay differs from the "
+                                            "[filter dropshadow] dropshadow-fast: frame %d: replay "
+                                            "differs from the "
                                             "reference in %ld pixels, not used\n",
                                             int(fpos),
                                             n);
@@ -786,7 +806,10 @@ mlt_filter filter_dropshadow_init(mlt_profile profile,
     properties.set("y", 8.0);
     properties.set("_shadow_cache", new ShadowCache, 0, [](void *p) {
         auto c = static_cast<ShadowCache *>(p);
-        mlt_log_debug(nullptr, "[filter dropshadow] shadow cache: %ld hits, %ld misses\n", c->hits, c->misses);
+        mlt_log_debug(nullptr,
+                      "[filter dropshadow] shadow cache: %ld hits, %ld misses\n",
+                      c->hits,
+                      c->misses);
         if (c->fast_hits || c->fast_misses)
             fast_summary(*c, c->verified ? MLT_LOG_ERROR : MLT_LOG_DEBUG);
         delete c;

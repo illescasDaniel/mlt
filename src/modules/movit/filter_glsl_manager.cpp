@@ -125,8 +125,8 @@ glsl_texture GlslManager::get_texture(int width, int height, GLint internal_form
     lock();
     for (int i = 0; i < texture_list.count(); ++i) {
         glsl_texture tex = (glsl_texture) texture_list.peek(i);
-        if (!__atomic_load_n(&tex->used, __ATOMIC_ACQUIRE) && (tex->width == width) && (tex->height == height)
-            && (tex->internal_format == internal_format)) {
+        if (!__atomic_load_n(&tex->used, __ATOMIC_ACQUIRE) && (tex->width == width)
+            && (tex->height == height) && (tex->internal_format == internal_format)) {
             glBindTexture(GL_TEXTURE_2D, tex->texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
